@@ -58,7 +58,7 @@ codex app-server  ◄──►  ~/.codex  ◄──►  Codex Desktop App (same 
 ### 安装为 AGY 全局插件
 
 ```bash
-git clone https://github.com/<your-username>/agy-codex-orchestrator.git
+git clone https://github.com/saiichi/agy-codex-orchestrator.git
 cd agy-codex-orchestrator
 npm ci
 npm run install:global

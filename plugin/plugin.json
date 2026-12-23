@@ -3,6 +3,8 @@
   "displayName": "AGY x Codex Architect-Executor",
   "version": "0.1.0",
   "description": "Use Antigravity as architect, designer, and monitor while delegating code execution and independent review to Codex with same-workspace Codex App visibility and convergence guardrails.",
+  "homepage": "https://github.com/saiichi/agy-codex-orchestrator",
+  "repository": "https://github.com/saiichi/agy-codex-orchestrator",
   "suggestedPrompts": [
     "Design and implement a new feature using the AGY architect + Codex executor workflow",
     "Run an independent read-only Codex review on my current changes and report P0/P1 findings",

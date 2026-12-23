@@ -4,6 +4,11 @@
   "description": "Antigravity (AGY) x Codex Architect-Executor-Reviewer workflow plugin and MCP bridge with Codex Desktop App workspace visibility, anti-over-defense guardrails, and guaranteed convergence.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/saiichi/agy-codex-orchestrator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/saiichi/agy-codex-orchestrator.git"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
