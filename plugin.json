@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-codex-orchestrator",
+  "displayName": "Codex Orchestrator",
+  "version": "0.2.0",
+  "description": "Orchestrate an architect-monitor workflow delegating coding and independent read-only review to Codex with Codex Desktop workspace sync.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Design and implement a new feature using the architect + Codex executor workflow",
+    "Run an independent read-only Codex review on my current changes and report P0/P1 findings",
+    "List active Codex threads in this workspace and inspect their progress"
+  ],
+  "author": {
+    "name": "saiichi",
+    "url": "https://github.com/saiichi"
+  },
+  "homepage": "https://github.com/saiichi/agy-codex-orchestrator",
+  "repository": "https://github.com/saiichi/agy-codex-orchestrator",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "orchestrator",
+    "code-review",
+    "multi-agent",
+    "workflow"
+  ]
+}

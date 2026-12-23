@@ -54,8 +54,17 @@ codex app-server  ◄──►  ~/.codex  ◄──►  Codex Desktop App (same 
 
 - macOS（或 Linux），已安装 **Antigravity** 与 **Codex Desktop App / Codex CLI**（`>= 0.177`）
 - **Node.js `>= 22.5`**（使用内置 `node:sqlite`，零原生编译依赖）
+- **适用范围**：本插件驱动用户本机的 Codex CLI / Codex Desktop，适用于 Antigravity App / CLI / IDE 等本地环境（不适用于无本机 Codex 的纯云端 Remote Agents）。
 
-### 安装为 AGY 全局插件
+### 方式一：通过 Antigravity CLI 一键安装（推荐）
+
+仓库已内置自包含的单文件 MCP Bridge（`scripts/bridge.mjs`），无需手动编译即可直接安装：
+
+```bash
+agy plugin install https://github.com/saiichi/agy-codex-orchestrator.git
+```
+
+### 方式二：从源码安装（开发者）
 
 ```bash
 git clone https://github.com/saiichi/agy-codex-orchestrator.git
@@ -64,7 +73,7 @@ npm ci
 npm run install:global
 ```
 
-`install:global` 会编译 TypeScript 并将插件部署到 `~/.gemini/config/plugins/agy-codex-orchestrator/`（自动解析本机 `node` 与 `dist/index.js` 路径，不修改 `~/.gemini/config/config.json`）。安装后可在 Antigravity 的 **Customizations / Plugins** 页面随时一键启停。
+两种方式均会将插件安装到 `~/.gemini/config/plugins/agy-codex-orchestrator/`（通过 `${PLUGIN_ROOT}` 定位脚本，不修改 `~/.gemini/config/config.json`）。安装后可在 Antigravity 的 **Customizations / Plugins** 页面随时一键启停。
 
 ### 运行 Phase 0 实机可见性探针
 
@@ -77,6 +86,8 @@ npm run probe -- --workspace /path/to/your/workspace
 ### 卸载
 
 ```bash
+agy plugin uninstall agy-codex-orchestrator
+# 或从仓库运行：
 npm run uninstall:global
 ```
 

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="arch" x1="48" y1="54" x2="120" y2="126" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="exec" x1="136" y1="130" x2="208" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% safe padding around rounded emblem for Light and Dark themes -->
+  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#bg)" stroke="#475569" stroke-width="3"/>
+  <!-- Bidirectional orchestration arcs -->
+  <path d="M128 74 C162 74 184 96 184 128" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+  <path d="M174 118 L184 130 L195 118" stroke="#94A3B8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M128 182 C94 182 72 160 72 128" stroke="#94A3B8" stroke-width="8" stroke-linecap="round"/>
+  <path d="M61 138 L72 126 L82 138" stroke="#94A3B8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Architect node (top-left diamond/compass) -->
+  <circle cx="88" cy="88" r="30" fill="url(#arch)"/>
+  <path d="M88 70 L102 88 L88 106 L74 88 Z" fill="#F8FAFC"/>
+  <!-- Executor / Reviewer node (bottom-right code check) -->
+  <circle cx="168" cy="168" r="30" fill="url(#exec)"/>
+  <path d="M155 168 L164 177 L182 159" stroke="#F8FAFC" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

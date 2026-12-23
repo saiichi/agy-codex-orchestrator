@@ -4,4 +4,3 @@ coverage/
 .DS_Store
 *.log
 .agy-codex/
-plugin/mcp_config.json

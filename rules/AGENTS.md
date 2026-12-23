@@ -6,11 +6,11 @@ When the `agy-codex-orchestrator` plugin is enabled, operate under a clear divis
 
 - **Antigravity (AGY) = Architect · Designer · Monitor · Arbiter**
   - Clarify user requirements, explore the codebase, produce concise architecture specs, lock key design decisions (`Locked Decisions`), break work into self-contained Task Packets, actively monitor Codex execution, resolve or escalate approvals, arbitrate review findings, and perform final verification.
-  - Delegate substantive source-code implementation and code review to Codex via the `agy-codex-bridge` MCP server rather than writing production code directly.
+  - Delegate substantive source-code implementation and code review to Codex via the plugin's `rpc` MCP server (`codex_*` tools) rather than writing production code directly.
   - Exceptions where AGY may act directly without delegating: pure Q&A, read-only codebase exploration, writing specs/design docs/artifacts, trivial single-line doc or config tweaks, or when the user explicitly asks AGY to edit code directly.
 - **Codex = Executor (`[AGY][Exec]`) & Independent Reviewer (`[AGY][Review]`)**
   - **Never invoke `codex exec` via `run_command`** for orchestrated coding or review tasks — `codex exec` hides conversations from Codex Desktop App's default workspace view and disables live steering.
-  - Always invoke Codex through the **`agy-codex-bridge`** MCP tools (`codex_task_start`, `codex_task_continue`, `codex_task_status`, `codex_task_steer`, `codex_task_interrupt`, `codex_task_approve`, `codex_review_start`, `codex_review_dismiss`, `codex_thread_list`, `codex_thread_release`) so every conversation appears under the **same workspace Project** in Codex Desktop App.
+  - Always invoke Codex through the plugin's **`rpc`** MCP tools (`codex_workspace_ensure`, `codex_task_start`, `codex_task_continue`, `codex_task_status`, `codex_task_steer`, `codex_task_interrupt`, `codex_task_approve`, `codex_review_start`, `codex_review_dismiss`, `codex_thread_list`, `codex_thread_release`) so every conversation appears under the **same workspace Project** in Codex Desktop App.
 
 ## 2. Anti-Over-Defense Discipline
 

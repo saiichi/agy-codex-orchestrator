@@ -1,6 +1,6 @@
 {
   "name": "agy-codex-orchestrator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Antigravity (AGY) x Codex Architect-Executor-Reviewer workflow plugin and MCP bridge with Codex Desktop App workspace visibility, anti-over-defense guardrails, and guaranteed convergence.",
   "type": "module",
   "license": "MIT",
@@ -13,23 +13,30 @@
     "node": ">=22.5.0"
   },
   "bin": {
-    "agy-codex-bridge": "./dist/index.js"
+    "agy-codex-bridge": "./scripts/bridge.mjs"
   },
   "files": [
-    "dist",
-    "plugin",
+    "plugin.json",
+    "mcp_config.json",
+    "hooks.json",
+    "assets",
+    "rules",
+    "skills",
     "scripts",
+    "dist",
     "README.md",
     "SPEC.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/bundle.mjs",
+    "bundle": "node scripts/bundle.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src tests",
     "test": "vitest run",
     "test:watch": "vitest",
     "probe": "node scripts/probe-codex-visibility.mjs",
+    "validate:plugin": "agy plugin validate --strict .",
     "install:global": "npm run build && bash scripts/install.sh",
     "uninstall:global": "bash scripts/uninstall.sh",
     "clean": "rm -rf dist coverage"
@@ -41,6 +48,7 @@
   "devDependencies": {
     "@eslint/js": "^9.26.0",
     "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
     "eslint": "^9.26.0",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.32.0",

@@ -1,12 +1,12 @@
 {
   "mcpServers": {
-    "agy-codex-bridge": {
-      "command": "__NODE_BIN__",
-      "args": ["__DIST_INDEX_JS__"],
+    "rpc": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/bridge.mjs"],
       "env": {
+        "AGY_CODEX_SYNC_DESKTOP_INDEX": "true",
         "AGY_CODEX_MAX_FIX_ROUNDS": "2",
         "AGY_CODEX_MAX_DISMISSED_P1": "2",
-        "AGY_CODEX_SYNC_DESKTOP_INDEX": "true",
         "AGY_CODEX_AUTO_APPROVE_SAFE": "true"
       }
     }

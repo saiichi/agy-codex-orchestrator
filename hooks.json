@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./hooks/role-guard.mjs",
+            "command": "node ./scripts/role-guard.mjs",
             "timeout": 5
           }
         ]
@@ -15,7 +15,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node ./hooks/stop-check.mjs",
+        "command": "node ./scripts/stop-check.mjs",
         "timeout": 5
       }
     ]
