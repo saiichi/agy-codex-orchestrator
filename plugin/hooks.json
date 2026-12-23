@@ -1,0 +1,23 @@
+{
+  "agy-codex-role-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/role-guard.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop-check.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

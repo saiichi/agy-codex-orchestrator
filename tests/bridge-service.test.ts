@@ -1,0 +1,429 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { BridgeService } from "../src/bridge-service.js";
+import type {
+  CodexClient,
+  NotificationHandler,
+  ServerRequestHandler,
+} from "../src/codex/app-server-client.js";
+import type {
+  JsonRpcId,
+  Project,
+  ThreadStartParams,
+  TurnStartParams,
+} from "../src/codex/protocol.js";
+import { loadConfig } from "../src/config.js";
+import { SessionRegistry } from "../src/storage/registry.js";
+import { ThreadMonitor } from "../src/workflow/monitor.js";
+
+class MockCodexClient implements CodexClient {
+  projects: Project[] = [];
+  threads = new Map<string, { id: string; name?: string; cwd?: string; projectId?: string; sandbox?: string; turns: Array<{ id: string; userText: string }> }>();
+  unsubscribed: string[] = [];
+  steered: Array<{ threadId: string; expectedTurnId: string; text: string }> = [];
+  serverResponses = new Map<JsonRpcId, unknown>();
+  activeDeltaTotal = 0;
+
+  private notifHandlers = new Set<NotificationHandler>();
+  private reqHandlers = new Set<ServerRequestHandler>();
+  private seq = 1;
+
+  onNotification(handler: NotificationHandler): () => void {
+    this.notifHandlers.add(handler);
+    return () => this.notifHandlers.delete(handler);
+  }
+
+  onServerRequest(handler: ServerRequestHandler): () => void {
+    this.reqHandlers.add(handler);
+    return () => this.reqHandlers.delete(handler);
+  }
+
+  emitNotification(method: string, params: unknown): void {
+    for (const h of this.notifHandlers) h(method, params);
+  }
+
+  emitServerRequest(id: JsonRpcId, method: string, params: unknown): void {
+    for (const h of this.reqHandlers) h(id, method, params);
+  }
+
+  respondToServerRequest(id: JsonRpcId, result: unknown): void {
+    this.serverResponses.set(id, result);
+  }
+
+  respondErrorToServerRequest(id: JsonRpcId, code: number, message: string): void {
+    this.serverResponses.set(id, { error: { code, message } });
+  }
+
+  markTurnActive(delta: number): void {
+    this.activeDeltaTotal += delta;
+  }
+
+  getServerInfo() {
+    return { codexBin: "mock-codex", userAgent: "mock/0.180", running: true };
+  }
+
+  async close(): Promise<void> {}
+
+  async projectList() {
+    return { data: this.projects };
+  }
+
+  async projectCreate(params: { name: string; roots: Array<{ path: string }>; idempotencyKey: string }) {
+    const project: Project = {
+      id: `proj-${this.seq++}`,
+      name: params.name,
+      roots: params.roots,
+    };
+    this.projects.push(project);
+    return { project };
+  }
+
+  async threadStart(params: ThreadStartParams) {
+    const id = `thr-${this.seq++}`;
+    this.threads.set(id, {
+      id,
+      cwd: params.cwd ?? undefined,
+      projectId: params.projectId ?? undefined,
+      sandbox: params.sandbox ?? undefined,
+      turns: [],
+    });
+    return { thread: { id, cwd: params.cwd ?? undefined, projectId: params.projectId ?? undefined } };
+  }
+
+  async threadResume(params: { threadId: string }) {
+    const t = this.threads.get(params.threadId);
+    return { thread: { id: params.threadId, cwd: t?.cwd, projectId: t?.projectId } };
+  }
+
+  async threadRead(params: { threadId: string }) {
+    const t = this.threads.get(params.threadId);
+    return { thread: { id: params.threadId, name: t?.name, cwd: t?.cwd, projectId: t?.projectId } };
+  }
+
+  async threadTurnsList(params: { threadId: string }) {
+    const t = this.threads.get(params.threadId);
+    return { data: (t?.turns ?? []).map((turn) => ({ id: turn.id })) };
+  }
+
+  async threadItemsList(params: { threadId: string; turnId?: string | null }) {
+    const t = this.threads.get(params.threadId);
+    const turn = t?.turns.find((x) => x.id === params.turnId);
+    return {
+      data: turn
+        ? [
+            {
+              type: "userMessage",
+              id: `item-${turn.id}`,
+              content: [{ type: "text", text: turn.userText }],
+            },
+          ]
+        : [],
+    };
+  }
+
+  async threadList() {
+    return {
+      data: Array.from(this.threads.values()).map((t) => ({
+        id: t.id,
+        name: t.name,
+        cwd: t.cwd,
+        projectId: t.projectId,
+      })),
+    };
+  }
+
+  async threadSetName(params: { threadId: string; name: string }) {
+    const t = this.threads.get(params.threadId);
+    if (t) t.name = params.name;
+    return {};
+  }
+
+  async threadMetadataUpdate() {
+    return {};
+  }
+
+  async threadUnsubscribe(params: { threadId: string }) {
+    this.unsubscribed.push(params.threadId);
+    return { status: "unsubscribed" };
+  }
+
+  async turnStart(params: TurnStartParams) {
+    const turnId = `turn-${this.seq++}`;
+    const t = this.threads.get(params.threadId);
+    const text = params.input.map((i) => (i.type === "text" ? i.text : "")).join("\n");
+    t?.turns.push({ id: turnId, userText: text });
+    return { turn: { id: turnId, status: "inProgress" } };
+  }
+
+  async turnSteer(params: { threadId: string; expectedTurnId: string; input: Array<{ type: string; text?: string }> }) {
+    this.steered.push({
+      threadId: params.threadId,
+      expectedTurnId: params.expectedTurnId,
+      text: params.input.map((i) => i.text ?? "").join("\n"),
+    });
+    return { turnId: params.expectedTurnId };
+  }
+
+  async turnInterrupt() {
+    return {};
+  }
+
+  async reviewStart(params: { threadId: string }) {
+    const turnId = `revturn-${this.seq++}`;
+    return { turn: { id: turnId, status: "inProgress" }, reviewThreadId: params.threadId };
+  }
+}
+
+describe("BridgeService end-to-end orchestration", () => {
+  let tmpRoot: string;
+  let workspaceDir: string;
+  let dataDir: string;
+  let mockClient: MockCodexClient;
+  let registry: SessionRegistry;
+  let monitor: ThreadMonitor;
+  let service: BridgeService;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-codex-test-"));
+    workspaceDir = path.join(tmpRoot, "sample-repo");
+    dataDir = path.join(tmpRoot, "data");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    const config = loadConfig({
+      AGY_CODEX_DATA_DIR: dataDir,
+      AGY_CODEX_MAX_FIX_ROUNDS: "2",
+    });
+    mockClient = new MockCodexClient();
+    registry = new SessionRegistry(dataDir);
+    monitor = new ThreadMonitor(mockClient, registry, config);
+    service = new BridgeService({ config, client: mockClient, registry, monitor });
+  });
+
+  afterEach(() => {
+    monitor.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("binds workspace to Codex project idempotently, monitors drift/approvals, and releases writer lock on completion", async () => {
+    const started = await service.taskStart({
+      workspacePath: workspaceDir,
+      title: "Implement cache",
+      taskPacket: "Build an in-memory TTL cache in src/cache.ts",
+      lockedDecisions: ["Use Map without external Redis"],
+      scopeIn: ["src/cache.ts"],
+      scopeOut: ["src/auth/"],
+      mode: "async",
+    });
+
+    expect(started.deduplicated).toBe(false);
+    expect(started.projectId).toBe("proj-1");
+    expect(started.codexDeepLink).toBe(`codex://threads/${started.threadId}`);
+    expect(mockClient.threads.get(started.threadId)?.name).toBe("[AGY][Exec] Implement cache");
+
+    // Duplicate receipt while running returns existing thread without creating a second one
+    const dup = await service.taskStart({
+      workspacePath: workspaceDir,
+      title: "Implement cache",
+      taskPacket: "Build an in-memory TTL cache in src/cache.ts",
+      lockedDecisions: ["Use Map without external Redis"],
+      scopeIn: ["src/cache.ts"],
+      scopeOut: ["src/auth/"],
+      mode: "async",
+    });
+    expect(dup.deduplicated).toBe(true);
+    expect(dup.threadId).toBe(started.threadId);
+
+    // Simulate safe command approval (auto-accepted) + high-risk approval (queued)
+    mockClient.emitServerRequest("req-safe", "item/commandExecution/requestApproval", {
+      threadId: started.threadId,
+      turnId: started.turnId,
+      itemId: "item-safe",
+      command: "npm test",
+      cwd: fs.realpathSync(workspaceDir),
+    });
+    expect(mockClient.serverResponses.get("req-safe")).toEqual({ decision: "accept" });
+
+    mockClient.emitServerRequest("req-risk", "item/commandExecution/requestApproval", {
+      threadId: started.threadId,
+      turnId: started.turnId,
+      itemId: "item-risk",
+      command: "git push --force origin main",
+      cwd: fs.realpathSync(workspaceDir),
+    });
+
+    // Simulate out-of-scope file modification triggering scope_drift watchdog alert
+    mockClient.emitNotification("item/completed", {
+      threadId: started.threadId,
+      item: {
+        type: "fileChange",
+        id: "fc-1",
+        changes: [{ path: "src/auth/token.ts", kind: "modify" }],
+      },
+    });
+
+    const st = await service.taskStatus({ threadId: started.threadId, waitSeconds: 0 });
+    expect(st.status).toBe("waiting_approval");
+    expect(st.pendingApprovals).toHaveLength(1);
+    expect(st.pendingApprovals[0]?.riskLevel).toBe("high_risk_escalate");
+    expect(st.watchdogAlerts.some((a) => a.code === "scope_drift")).toBe(true);
+
+    // Monitor declines high-risk approval and steers Codex back in scope
+    service.taskApprove({
+      threadId: started.threadId,
+      requestId: st.pendingApprovals[0]!.requestId,
+      decision: "decline",
+    });
+    expect(mockClient.serverResponses.get("req-risk")).toEqual({ decision: "decline" });
+
+    await service.taskSteer({
+      threadId: started.threadId,
+      expectedTurnId: started.turnId!,
+      message: "Revert src/auth/token.ts and stay within src/cache.ts",
+    });
+    expect(mockClient.steered).toHaveLength(1);
+
+    // Complete turn -> must auto-unsubscribe to release writer lock
+    mockClient.emitNotification("item/completed", {
+      threadId: started.threadId,
+      item: { type: "agentMessage", id: "msg-1", text: "Done implementing src/cache.ts" },
+    });
+    mockClient.emitNotification("turn/completed", {
+      threadId: started.threadId,
+      turn: { id: started.turnId, status: "completed" },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mockClient.unsubscribed).toContain(started.threadId);
+    expect(mockClient.activeDeltaTotal).toBe(0);
+  });
+
+  it("detects human intervention made directly in Codex App when continuing a thread", async () => {
+    const started = await service.taskStart({
+      workspacePath: workspaceDir,
+      title: "Fix bug",
+      taskPacket: "Fix off-by-one",
+      mode: "async",
+    });
+
+    mockClient.emitNotification("turn/completed", {
+      threadId: started.threadId,
+      turn: { id: started.turnId, status: "completed" },
+    });
+
+    // Simulate human typing an extra turn in Codex Desktop App
+    mockClient.threads.get(started.threadId)?.turns.push({
+      id: "human-turn-99",
+      userText: "Please also export the helper function",
+    });
+
+    const cont = await service.taskContinue({
+      threadId: started.threadId,
+      instruction: "Proceed with cleanup",
+      mode: "async",
+    });
+
+    expect(cont.humanIntervened).toBe(true);
+    expect(cont.humanMessages).toContain("Please also export the helper function");
+  });
+
+  it("runs independent read-only review thread, tracks dismissals, and prevents P0 dismissal", async () => {
+    const exec = await service.taskStart({
+      workspacePath: workspaceDir,
+      title: "Parser",
+      taskPacket: "Write parser",
+      mode: "async",
+    });
+    mockClient.emitNotification("turn/completed", {
+      threadId: exec.threadId,
+      turn: { id: exec.turnId, status: "completed" },
+    });
+
+    // Start independent review and simulate structured JSON response from Reviewer
+    const reviewPromise = service.reviewStart({
+      workspacePath: workspaceDir,
+      title: "Parser",
+      target: "uncommitted",
+      specContext: "Must parse JSON cleanly",
+      executorThreadId: exec.threadId,
+    });
+
+    // Wait one tick for review thread to register
+    await new Promise((r) => setTimeout(r, 10));
+    const reviewThread = Array.from(mockClient.threads.values()).find((t) =>
+      t.name?.startsWith("[AGY][Review]"),
+    );
+    expect(reviewThread).toBeDefined();
+    expect(reviewThread?.sandbox).toBe("read-only");
+    expect(reviewThread?.projectId).toBe(exec.projectId);
+
+    const reviewPayload = {
+      verdict: "REQUEST_CHANGES",
+      summary: "One P1 and one P0",
+      spec_compliance: { passed: false, gaps: ["Missing empty check"] },
+      findings: [
+        {
+          id: "F-01",
+          severity: "P1",
+          category: "correctness",
+          file: "src/parser.ts",
+          line: 14,
+          evidence_type: "concrete_bug_trace",
+          repro_or_trace: "Calling parse('') throws unhandled SyntaxError instead of returning error",
+          introduced_by_fix: false,
+          description: "Empty string throws unhandled SyntaxError",
+          recommendation: "Return structured error on empty input",
+        },
+        {
+          id: "F-02",
+          severity: "P0",
+          category: "security",
+          file: "src/parser.ts",
+          line: 30,
+          evidence_type: "security_exploit",
+          repro_or_trace: "Payload __proto__ pollutes Object.prototype during merge",
+          introduced_by_fix: false,
+          description: "Prototype pollution via unsanitized key merge",
+          recommendation: "Skip __proto__ and constructor keys",
+        },
+      ],
+      verification_notes: "Reviewed diff",
+    };
+
+    mockClient.emitNotification("item/completed", {
+      threadId: reviewThread!.id,
+      item: { type: "agentMessage", id: "rev-msg-1", text: JSON.stringify(reviewPayload) },
+    });
+    mockClient.emitNotification("turn/completed", {
+      threadId: reviewThread!.id,
+      turn: { id: "turn-x", status: "completed" },
+    });
+
+    const reviewRes = await reviewPromise;
+    expect(reviewRes.evaluation.verdict).toBe("REQUEST_CHANGES");
+    expect(reviewRes.evaluation.confirmedFindings).toHaveLength(2);
+
+    const p1 = reviewRes.evaluation.confirmedFindings.find((f) => f.severity === "P1")!;
+    const p0 = reviewRes.evaluation.confirmedFindings.find((f) => f.severity === "P0")!;
+
+    // P0 cannot be unilaterally dismissed
+    expect(() =>
+      service.reviewDismiss({
+        executorThreadId: exec.threadId,
+        findingFingerprint: p0.fingerprint,
+        rationale: "Ignore security",
+      }),
+    ).toThrow(/P0/);
+
+    // P1 can be dismissed by Architect with rationale
+    const dismissRes = service.reviewDismiss({
+      executorThreadId: exec.threadId,
+      findingFingerprint: p1.fingerprint,
+      rationale: "Internal caller always validates non-empty string per D-1",
+      lockedDecisionRef: "D-1",
+    });
+    expect(dismissRes.recorded).toBe(true);
+    expect(dismissRes.dismissedP1Count).toBe(1);
+  });
+});

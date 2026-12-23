@@ -1,0 +1,130 @@
+# agy-codex-orchestrator
+
+> **Antigravity (AGY) × Codex 协同工作流全局插件与 MCP 桥接层**
+> 让 **AGY（Gemini）担任架构师、设计者、监控者与仲裁者**，让 **Codex（GPT）担任执行者与独立代码审查者**；每一次由 AGY 发起的执行与审查对话都**原生可见于 Codex Desktop App 的同一 Workspace / Project**，并内置**防 GPT 过度防御**与**防 Gemini × GPT 分歧不收敛**的确定性工程护栏。
+
+---
+
+## 核心特性
+
+- **清晰的角色边界**：
+  - **AGY（Gemini）**：架构调研、设计方案、锁定关键决策（`Locked Decisions`）、拆分 Task Packet、实时异步监控与偏航纠偏（`turn/steer`）、审批路由与终审交付。
+  - **Codex Executor（`[AGY][Exec]`）**：在 `workspace-write` 沙盒（或可选隔离 Git Worktree）中精准实现与跑测。
+  - **Codex Reviewer（`[AGY][Review]`）**：在同一 Workspace 下新开**独立只读线程**（`sandbox="read-only"`），按严格举证标准执行代码审查。
+- **Codex Desktop App 同 Workspace 可见 + 人机无缝接力**：
+  - 基于官方 **`codex app-server` JSON-RPC 2.0** 协议（而非会隐藏在侧边栏外的 `codex exec`），优先对齐本机 Codex App 内置 CLI 版本。
+  - 通过 `project/list` → 幂等 `project/create` → `thread/start(cwd, projectId, threadSource="user")` → `thread/name/set` 自动归入与 AGY 相同的 Workspace Project。
+  - 每轮 Turn 结束主动 `thread/unsubscribe` 释放活跃写锁，人类随时可在 Codex App 中直接接管追问；下次 `codex_task_continue` 会自动检测并同步人类新增消息。
+  - 无活跃任务时自动闲置回收 `app-server` 子进程，避免长驻进程引发的 Refresh Token 失效与子 MCP 进程堆积。
+- **三层防 GPT 过度防御（Anti-Over-Defense）**：
+  - Executor 指令：信任内部类型不变量、Fail Fast、严格 YAGNI 与最小 Diff，禁止层层 `try/catch` 吞错和冗余防御样板。
+  - Reviewer Schema：强制 `P0`/`P1` 必须附带 `file:line`、`evidence_type` 与具体 `repro_or_trace`，并主动检出 `over_defense` 膨胀。
+  - 代码级自动降级（`convergence-guard.ts`）：缺少具体举证、空泛 "what-if" 假想、或指向本次 Diff 范围外存量代码的 `P1`，自动降级为 `P2`。
+- **确定性有限步收敛（防 Gemini × GPT 扯皮不收敛）**：
+  - **权威边界矩阵**：`Locked Decisions` 归 AGY（除非 Reviewer 给出可复现 `P0` 反例）；客观 Bug 以可执行测试一锤定音；风格偏好永不阻断。
+  - **单调问题台账 + 增量复审（Delta-Only）**：第 2 轮起禁止在未改动的第 1 轮代码上移动球门新造 `P1`，程序级拦截重复提交已被架构师驳回的指纹。
+  - **硬熔断 + 双向裁决卡**：超过最大修复轮次（默认 `2`，硬上限 `3`）、发生 `A → B → A` Diff 震荡、或反复争议时立即熔断，输出清晰对比裁决卡交由人类 10 秒拍板。
+
+---
+
+## 架构概览
+
+```text
+Antigravity (AGY / Gemini: Architect · Designer · Monitor)
+   │  Rules (AGENTS.md) + Skills + Lightweight Hooks
+   ▼
+MCP Server: agy-codex-bridge (TypeScript / Node.js, Stdio)
+   ├── Workspace Resolver  ──► project/list & idempotent project/create
+   ├── App-Server Client   ──► JSON-RPC 2.0 + idle process recycle
+   ├── Thread Monitor      ──► long-poll status + Watchdog (drift/thrash/stall)
+   ├── Approval Router     ──► safe whitelist / high-risk escalate to user
+   └── Convergence Guard   ──► evidence bar + delta ledger + circuit breaker
+   │
+   ▼  JSON-RPC 2.0 over stdio
+codex app-server  ◄──►  ~/.codex  ◄──►  Codex Desktop App (same Workspace!)
+```
+
+完整设计见 [SPEC.md](./SPEC.md)。
+
+---
+
+## 快速开始
+
+### 前置依赖
+
+- macOS（或 Linux），已安装 **Antigravity** 与 **Codex Desktop App / Codex CLI**（`>= 0.177`）
+- **Node.js `>= 22`**
+
+### 安装为 AGY 全局插件
+
+```bash
+git clone https://github.com/<your-username>/agy-codex-orchestrator.git
+cd agy-codex-orchestrator
+npm ci
+npm run install:global
+```
+
+`install:global` 会编译 TypeScript 并将插件部署到 `~/.gemini/config/plugins/agy-codex-orchestrator/`（自动解析本机 `node` 与 `dist/index.js` 路径，不修改 `~/.gemini/config/config.json`）。安装后可在 Antigravity 的 **Customizations / Plugins** 页面随时一键启停。
+
+### 运行 Phase 0 实机可见性探针
+
+```bash
+npm run probe -- --workspace /path/to/your/workspace
+```
+
+该脚本会在目标 Workspace 中通过官方 `codex app-server` 创建一个只读探针线程并释放写锁，打印 `codex://threads/<id>` 链接供你在 Codex Desktop App 中确认分组与可见性。
+
+### 卸载
+
+```bash
+npm run uninstall:global
+```
+
+---
+
+## MCP 工具列表（`agy-codex-bridge`）
+
+| Tool | 说明 |
+| :--- | :--- |
+| `codex_workspace_ensure` | 规范化路径并幂等创建/匹配对应 Codex Project |
+| `codex_task_start` | 创建 `[AGY][Exec]` 线程并启动任务（支持 `async`/`sync`、幂等回执、可选 Git Worktree） |
+| `codex_task_continue` | 复用既有 Exec 线程发送追问/修复指令（自动检测人类在 Codex App 的中途介入） |
+| `codex_task_status` | 异步长轮询监控（增量事件、修改文件、待审批项、Watchdog 告警） |
+| `codex_task_steer` | 向运行中 Turn 注入实时纠偏（`turn/steer`） |
+| `codex_task_interrupt` | 优雅中断偏航或卡死的 Turn（`turn/interrupt`） |
+| `codex_task_approve` | 回复执行期审批请求（高危命令强制先请示人类） |
+| `codex_review_start` | 启动独立只读 `[AGY][Review]` 线程并运行收敛与证据门槛校验 |
+| `codex_review_dismiss` | 架构师记录非 `P0` 问题的驳回理由（写入单调台账防复提） |
+| `codex_thread_list` | 查询当前 Workspace 关联的 Codex 线程及直达深链 |
+| `codex_thread_release` | 主动释放写锁（`thread/unsubscribe`）并可选唤起 Codex App |
+
+---
+
+## 可选环境变量配置
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `AGY_CODEX_BIN` | 自动探测（优先 Codex App 内置 CLI） | 显式指定 `codex` 二进制路径 |
+| `AGY_CODEX_CLIENT_NAME` | `agy-codex-orchestrator` | `initialize.clientInfo.name` 标识 |
+| `AGY_ROLE_GUARD_MODE` | `advisory` | `advisory`（推荐） / `strict`（硬拦截 AGY 改业务源码） / `off` |
+| `AGY_CODEX_MAX_FIX_ROUNDS` | `2`（硬上限 `3`） | 最大自动修复轮次，超限熔断 |
+| `AGY_CODEX_MAX_DISMISSED_P1` | `2` | 同任务架构师驳回 `P1` 触发熔断阈值 |
+| `AGY_CODEX_AUTO_APPROVE_SAFE` | `true` | 是否自动放行工作区内白名单读/测命令 |
+| `AGY_CODEX_IDLE_TTL_MS` | `300000` (5 min) | 无活跃 Turn 时自动回收 `codex app-server` 进程 |
+| `AGY_CODEX_DEFAULT_MODEL` | 继承 Codex 默认配置 | 覆盖默认 Codex 模型 |
+| `AGY_CODEX_DEFAULT_EFFORT` | 继承 Codex 默认配置 | 覆盖默认 reasoning effort |
+
+---
+
+## 开发与测试
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+## License
+
+[MIT](./LICENSE)

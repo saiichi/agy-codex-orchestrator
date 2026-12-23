@@ -1,0 +1,88 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { CodexAppServerClient } from "../src/codex/app-server-client.js";
+import { loadConfig } from "../src/config.js";
+
+describe("CodexAppServerClient stdio JSON-RPC framing & idle lifecycle", () => {
+  let tmpDir: string | undefined;
+
+  afterEach(() => {
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      tmpDir = undefined;
+    }
+  });
+
+  it("initializes with experimentalApi, routes notifications & server requests, and recycles cleanly", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mock-codex-"));
+    const mockBin = path.join(tmpDir, "mock-codex.mjs");
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { userAgent: "mock-codex/0.180", experimental: msg.params?.capabilities?.experimentalApi === true }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "project/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { data: [{ id: "p-1", name: "demo", roots: [{ path: "/tmp/demo" }] }] }
+    }) + "\\n");
+    // Also emit a notification & server request to verify bidirectional framing
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "thread/status/changed",
+      params: { threadId: "t-1", status: "ok" }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "srv-req-1",
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "t-1", command: "npm test" }
+    }) + "\\n");
+    return;
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const config = loadConfig({
+      AGY_CODEX_BIN: mockBin,
+      AGY_CODEX_IDLE_TTL_MS: "10000",
+    });
+    const client = new CodexAppServerClient(config);
+
+    const seenNotifs: string[] = [];
+    const seenServerReqs: string[] = [];
+    client.onNotification((m) => seenNotifs.push(m));
+    client.onServerRequest((id, m) => {
+      seenServerReqs.push(m);
+      client.respondToServerRequest(id, { decision: "accept" });
+    });
+
+    const list = await client.projectList();
+    expect(list.data).toHaveLength(1);
+    expect(list.data[0]?.id).toBe("p-1");
+    expect(client.getServerInfo().running).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(seenNotifs).toContain("thread/status/changed");
+    expect(seenServerReqs).toContain("item/commandExecution/requestApproval");
+
+    await client.close();
+    expect(client.getServerInfo().running).toBe(false);
+  });
+});
