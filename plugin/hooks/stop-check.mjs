@@ -26,7 +26,11 @@ try {
 }
 
 // Guard against continuation loops and non-normal terminations
-if (payload.continuationActive === true || payload.terminationReason !== "NO_TOOL_CALL") {
+if (
+  payload.fullyIdle === false ||
+  payload.continuationActive === true ||
+  payload.terminationReason !== "NO_TOOL_CALL"
+) {
   process.stdout.write("{}\n");
   process.exit(0);
 }

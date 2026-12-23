@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { SessionRegistry } from "../storage/registry.js";
 import type { CodexClient } from "./app-server-client.js";
+import { safeRealpath, syncCodexDesktopProjectIndex } from "./desktop-project-sync.js";
 import type { Project } from "./protocol.js";
 
 export interface EnsureWorkspaceResult {
@@ -28,19 +29,11 @@ export function codexDeepLink(threadId: string): string {
   return `codex://threads/${threadId}`;
 }
 
-function safeRealpath(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
 export async function ensureWorkspaceProject(
   client: CodexClient,
   registry: SessionRegistry,
   rawWorkspacePath: string,
-  options: { projectName?: string; openInApp?: boolean } = {},
+  options: { projectName?: string; openInApp?: boolean; codexHome?: string; syncDesktopIndex?: boolean } = {},
 ): Promise<EnsureWorkspaceResult> {
   const workspacePath = normalizeWorkspacePath(rawWorkspacePath);
 
@@ -90,6 +83,15 @@ export async function ensureWorkspaceProject(
     projectName: matched.name,
     lastSyncedAt: new Date().toISOString(),
   });
+
+  if (options.syncDesktopIndex) {
+    syncCodexDesktopProjectIndex({
+      codexHome: options.codexHome,
+      workspacePath,
+      projectName: matched.name,
+      appServerProjectId: matched.id,
+    });
+  }
 
   const info = client.getServerInfo();
 

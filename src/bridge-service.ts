@@ -1,10 +1,12 @@
 import type { BridgeConfig } from "./config.js";
 import type { CodexClient } from "./codex/app-server-client.js";
+import { syncCodexDesktopProjectIndex } from "./codex/desktop-project-sync.js";
 import type { ApprovalDecision, AskForApproval, SandboxMode } from "./codex/protocol.js";
 import {
   codexDeepLink,
   createIsolatedWorktree,
   ensureWorkspaceProject,
+  type EnsureWorkspaceResult,
   inspectGitDiff,
   normalizeWorkspacePath,
   openThreadInCodexApp,
@@ -51,7 +53,20 @@ export class BridgeService {
   }) {
     return ensureWorkspaceProject(this.client, this.registry, input.workspacePath, {
       projectName: input.projectName,
+      codexHome: this.config.codexHome,
+      syncDesktopIndex: this.config.syncDesktopIndex,
       openInApp: input.openInApp,
+    });
+  }
+
+  private syncDesktopThread(ws: EnsureWorkspaceResult, threadId: string): void {
+    if (!this.config.syncDesktopIndex) return;
+    syncCodexDesktopProjectIndex({
+      codexHome: this.config.codexHome,
+      workspacePath: ws.workspacePath,
+      projectName: ws.projectName,
+      appServerProjectId: ws.codexProjectId,
+      threadId,
     });
   }
 
@@ -119,6 +134,7 @@ export class BridgeService {
       ephemeral: false,
     });
     const threadId = threadRes.thread.id;
+    this.syncDesktopThread(ws, threadId);
 
     await this.client.threadSetName({ threadId, name: threadTitle });
 
@@ -433,6 +449,7 @@ export class BridgeService {
       ephemeral: false,
     });
     const reviewThreadId = threadRes.thread.id;
+    this.syncDesktopThread(ws, reviewThreadId);
     await this.client.threadSetName({ threadId: reviewThreadId, name: reviewTitle });
 
     const priorLedger = execRec?.issueLedger ?? {};

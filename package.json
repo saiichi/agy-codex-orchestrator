@@ -10,7 +10,7 @@
     "url": "https://github.com/saiichi/agy-codex-orchestrator.git"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.5.0"
   },
   "bin": {
     "agy-codex-bridge": "./dist/index.js"

@@ -7,6 +7,8 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
@@ -39,6 +41,13 @@ function parseArgs(argv) {
       args.clientName = argv[++i];
     } else if (token === "--title" && argv[i + 1]) {
       args.title = argv[++i];
+    } else if (token === "--assign-existing") {
+      const threadId = argv[++i];
+      const projectId = argv[++i];
+      if (!threadId || !projectId || threadId.startsWith("--") || projectId.startsWith("--")) {
+        throw new Error("Expected --assign-existing <threadId> <projectId>");
+      }
+      args.existing = { threadId, projectId };
     } else if (token === "--open") {
       args.openInApp = true;
     } else if (token === "--skip-turn") {
@@ -154,11 +163,113 @@ class SimpleAppServerClient {
   }
 }
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+// Keep the probe runnable before build and aligned with desktop-project-sync.ts.
+function syncDesktopProjectIndex(workspacePath, projectName, appServerProjectId, threadId) {
+  if (process.env.AGY_CODEX_SYNC_DESKTOP_INDEX === "false") {
+    return { synced: false, reason: "sync_disabled" };
+  }
+  const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+  const dbPath = path.join(codexHome, ".codex-global-state.sqlite");
+  if (!fs.existsSync(dbPath)) return { synced: false, reason: "global_state_db_not_found" };
+
+  let sqlite;
+  try {
+    sqlite = createRequire(import.meta.url)("node:sqlite");
+  } catch {
+    return { synced: false, reason: "sqlite_unavailable" };
+  }
+
+  let db;
+  let inTransaction = false;
+  try {
+    db = new sqlite.DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
+    inTransaction = true;
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()) {
+      db.exec("COMMIT");
+      return { synced: false, reason: "settings_table_missing" };
+    }
+
+    const select = db.prepare("SELECT value FROM settings WHERE scope='global' AND key=?");
+    const upsert = db.prepare(
+      "INSERT INTO settings(scope, key, value) VALUES ('global', ?, ?) " +
+      "ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value",
+    );
+    function read(key, fallback) {
+      const row = select.get(key);
+      return row ? JSON.parse(row.value) : fallback;
+    }
+    function write(key, value) {
+      upsert.run(key, JSON.stringify(value));
+    }
+
+    const projects = read("local-projects", {});
+    const hostKey = "app-server-project-id-by-legacy-project-id-by-host";
+    const byHost = read(hostKey, {});
+    const mapping = (byHost[`local:${codexHome}`] ??= {});
+    const root = safeRealpath(workspacePath);
+    const existing = Object.values(projects).find((project) =>
+      project.rootPaths.some((p) => safeRealpath(p) === root),
+    ) ?? Object.values(projects).find((project) => mapping[project.id] === appServerProjectId);
+
+    const legacyProjectId = existing?.id ?? crypto.randomUUID();
+    if (!existing) {
+      const now = Date.now();
+      projects[legacyProjectId] = {
+        id: legacyProjectId, name: projectName, rootPaths: [workspacePath], createdAt: now, updatedAt: now,
+      };
+      write("local-projects", projects);
+      const order = read("project-order", []);
+      if (!order.includes(legacyProjectId)) write("project-order", [legacyProjectId, ...order]);
+    }
+
+    mapping[legacyProjectId] = appServerProjectId;
+    write(hostKey, byHost);
+    if (threadId) {
+      const assignments = read("thread-project-assignments", {});
+      assignments[threadId] = { projectKind: "local", projectId: legacyProjectId };
+      write("thread-project-assignments", assignments);
+      const hosts = read("thread-project-membership-host-ids", {});
+      hosts[threadId] = "local";
+      write("thread-project-membership-host-ids", hosts);
+      const projectless = read("projectless-thread-ids", []);
+      if (Array.isArray(projectless) && projectless.includes(threadId)) {
+        write("projectless-thread-ids", projectless.filter((id) => id !== threadId));
+      }
+    }
+
+    db.exec("COMMIT");
+    return { synced: true, legacyProjectId, createdLocalProject: !existing, threadAssigned: Boolean(threadId) };
+  } catch (error) {
+    if (inTransaction) db.exec("ROLLBACK");
+    return { synced: false, reason: "sync_failed", error: String(error) };
+  } finally {
+    db?.close();
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   const codexBin = resolveCodexBin();
   const workspacePath = fs.realpathSync(args.workspace);
   const projectName = path.basename(workspacePath);
+
+  if (args.existing) {
+    const result = syncDesktopProjectIndex(
+      workspacePath, projectName, args.existing.projectId, args.existing.threadId,
+    );
+    console.log("[Probe] desktop index:", JSON.stringify(result));
+    return;
+  }
+
   const idempotencyKey = `agy-ws:${crypto.createHash("sha256").update(workspacePath).digest("hex").slice(0, 16)}`;
 
   console.log(`[Probe] codexBin: ${codexBin}`);
@@ -221,6 +332,9 @@ async function main() {
     console.log(
       `[Probe] thread started: id=${threadId}, projectId=${threadRes.thread.projectId}, source=${JSON.stringify(threadRes.thread.source)}`,
     );
+
+    const result = syncDesktopProjectIndex(workspacePath, matchedProject.name, projectId, threadId);
+    console.log("[Probe] desktop index:", JSON.stringify(result));
 
     // 3. Name the thread
     await client.request("thread/name/set", {

@@ -53,7 +53,7 @@ codex app-server  ◄──►  ~/.codex  ◄──►  Codex Desktop App (same 
 ### 前置依赖
 
 - macOS（或 Linux），已安装 **Antigravity** 与 **Codex Desktop App / Codex CLI**（`>= 0.177`）
-- **Node.js `>= 22`**
+- **Node.js `>= 22.5`**（使用内置 `node:sqlite`，零原生编译依赖）
 
 ### 安装为 AGY 全局插件
 
@@ -105,6 +105,7 @@ npm run uninstall:global
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `AGY_CODEX_BIN` | 自动探测（优先 Codex App 内置 CLI） | 显式指定 `codex` 二进制路径 |
+| `AGY_CODEX_SYNC_DESKTOP_INDEX` | `true` | 同步 Codex Desktop 侧边栏项目分组索引（`.codex-global-state.sqlite`），确保 `[AGY][Exec]` / `[AGY][Review]` 直接归属到对应 Workspace 文件夹 |
 | `AGY_CODEX_CLIENT_NAME` | `agy-codex-orchestrator` | `initialize.clientInfo.name` 标识 |
 | `AGY_ROLE_GUARD_MODE` | `advisory` | `advisory`（推荐） / `strict`（硬拦截 AGY 改业务源码） / `off` |
 | `AGY_CODEX_MAX_FIX_ROUNDS` | `2`（硬上限 `3`） | 最大自动修复轮次，超限熔断 |

@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveCodexHome } from "./codex/desktop-project-sync.js";
 
 export type RoleGuardMode = "advisory" | "strict" | "off";
 
 export interface BridgeConfig {
   codexBin: string;
+  codexHome: string;
+  syncDesktopIndex: boolean;
   clientName: string;
   clientTitle: string;
   clientVersion: string;
@@ -72,6 +75,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
 
   return {
     codexBin: resolveCodexBin(env),
+    codexHome: resolveCodexHome(env),
+    syncDesktopIndex: env.AGY_CODEX_SYNC_DESKTOP_INDEX !== "false",
     clientName: env.AGY_CODEX_CLIENT_NAME?.trim() || "agy-codex-orchestrator",
     clientTitle: "AGY Codex Orchestrator",
     clientVersion: "0.1.0",

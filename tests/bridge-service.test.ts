@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BridgeService } from "../src/bridge-service.js";
 import type {
   CodexClient,
@@ -193,6 +194,7 @@ describe("BridgeService end-to-end orchestration", () => {
 
     const config = loadConfig({
       AGY_CODEX_DATA_DIR: dataDir,
+      CODEX_HOME: tmpRoot,
       AGY_CODEX_MAX_FIX_ROUNDS: "2",
     });
     mockClient = new MockCodexClient();
@@ -204,6 +206,76 @@ describe("BridgeService end-to-end orchestration", () => {
   afterEach(() => {
     monitor.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("groups executor and reviewer threads in the ensured Desktop project", async () => {
+    const db = new DatabaseSync(path.join(tmpRoot, ".codex-global-state.sqlite"));
+    try {
+      db.exec("CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope, key))");
+      const read = db.prepare("SELECT value FROM settings WHERE scope='global' AND key=?");
+      const workspace = await service.workspaceEnsure({ workspacePath: workspaceDir });
+      const [projectId] = JSON.parse(read.get("project-order")!.value as string);
+      expect(JSON.parse(read.get("app-server-project-id-by-legacy-project-id-by-host")!.value as string))
+        .toEqual({ [`local:${tmpRoot}`]: { [projectId]: workspace.codexProjectId } });
+
+      const input = { workspacePath: workspaceDir, title: "Parser" };
+      const exec = await service.taskStart({ ...input, taskPacket: "Write parser" });
+      const review = service.reviewStart({
+        ...input,
+        target: "uncommitted",
+        specContext: "Parse JSON",
+        executorThreadId: exec.threadId,
+      });
+      const reviewer = await vi.waitFor(() => {
+        const thread = Array.from(mockClient.threads.values()).find((t) => t.name?.startsWith("[AGY][Review]"));
+        expect(thread?.turns).toHaveLength(1);
+        return thread!;
+      });
+      mockClient.emitNotification("item/completed", {
+        threadId: reviewer.id,
+        item: { type: "agentMessage", id: "msg", text: JSON.stringify({ verdict: "APPROVE", findings: [] }) },
+      });
+      mockClient.emitNotification("turn/completed", {
+        threadId: reviewer.id, turn: { id: reviewer.turns[0]!.id, status: "completed" },
+      });
+      const { reviewThreadId } = await review;
+      const assignment = { projectKind: "local", projectId };
+      expect(JSON.parse(read.get("thread-project-assignments")!.value as string)).toEqual({
+        [exec.threadId]: assignment,
+        [reviewThreadId]: assignment,
+      });
+      expect(JSON.parse(read.get("thread-project-membership-host-ids")!.value as string)).toEqual({
+        [exec.threadId]: "local",
+        [reviewThreadId]: "local",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("completes and releases the writer lock when Desktop assignment fails", async () => {
+    const db = new DatabaseSync(path.join(tmpRoot, ".codex-global-state.sqlite"));
+    try {
+      db.exec(`CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope, key));
+        CREATE TRIGGER fail BEFORE INSERT ON settings WHEN NEW.key='thread-project-assignments'
+        BEGIN SELECT RAISE(ABORT, 'assignment failed'); END`);
+      const started = await service.taskStart({
+        workspacePath: workspaceDir, title: "Parser", taskPacket: "Write parser", mode: "async",
+      });
+      expect(db.prepare("SELECT * FROM settings").all()).toEqual([]);
+      expect(mockClient.activeDeltaTotal).toBe(1);
+      expect(mockClient.threads.get(started.threadId)?.turns[0]?.id).toBe(started.turnId);
+      mockClient.emitNotification("turn/completed", {
+        threadId: started.threadId,
+        turn: { id: started.turnId, status: "completed" },
+      });
+      await vi.waitFor(() => {
+        expect(mockClient.unsubscribed).toEqual([started.threadId]);
+        expect(mockClient.activeDeltaTotal).toBe(0);
+      });
+    } finally {
+      db.close();
+    }
   });
 
   it("binds workspace to Codex project idempotently, monitors drift/approvals, and releases writer lock on completion", async () => {
