@@ -42,7 +42,7 @@ jobs:
                 const count = msg.result.tools.length;
                 console.log("Standalone bridge tools:", count);
                 proc.kill("SIGTERM");
-                process.exit(count === 11 ? 0 : 1);
+                process.exit(count === 13 ? 0 : 1);
               }
             });
             send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "ci", version: "0.2.0" } } });
