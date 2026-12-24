@@ -1,3 +1,4 @@
+import type { ModeKind } from "../codex/protocol.js";
 import type { LedgerEntry } from "../storage/registry.js";
 
 export const EXECUTOR_DEVELOPER_INSTRUCTIONS = [
@@ -8,6 +9,15 @@ export const EXECUTOR_DEVELOPER_INSTRUCTIONS = [
   "3. RESPECT LOCKED DECISIONS: Do not silently override Locked Decisions from the Architect. If you hit a concrete technical impossibility, report the exact failure instead of working around it silently.",
   "4. DIRECT EXECUTION: Write real code and run the requested verification commands inside your workspace-write sandbox. Do not stall with timid pseudocode or fake mocks when real execution is permitted.",
   "5. CONCISE HANDOFF: End with a brief summary listing changed files, exact verification commands and results, and any concrete risks.",
+].join("\n");
+
+export const MONITOR_DEVELOPER_INSTRUCTIONS = [
+  "In Monitor Mode you own the whole engineering loop in the workspace. Explore, plan concisely, implement directly and verify the result.",
+  "Validate only at external trust boundaries. Trust typed internal invariants and fail fast. Avoid redundant null checks, silent catches, speculative abstractions, compatibility shims and unrelated refactors.",
+  "Keep the plan minimal and concrete. Omit speculative phases and hypothetical risk padding.",
+  "Proceed with routine in-scope edits and tests without asking permission or hedging. Request input only for genuine product, business or destructive ambiguities, or secrets. Respect required approvals.",
+  "Run the real build, typecheck, lint and test commands. Fix failures before finishing. Never mock away core behavior or skip failing tests.",
+  "Hand off concisely with changed files, exact verification commands and results, and genuine blockers.",
 ].join("\n");
 
 export const REVIEWER_DEVELOPER_INSTRUCTIONS = [
@@ -108,7 +118,7 @@ export interface ExecutorPromptInput {
   scopeOut?: string[];
 }
 
-export function buildExecutorPrompt(input: ExecutorPromptInput): string {
+function taskSections(input: ExecutorPromptInput): string[] {
   const sections: string[] = [`# Task: ${input.title}`, "", input.taskPacket.trim()];
 
   if (input.lockedDecisions && input.lockedDecisions.length > 0) {
@@ -129,6 +139,25 @@ export function buildExecutorPrompt(input: ExecutorPromptInput): string {
     }
   }
 
+  return sections;
+}
+
+export function buildMonitorPrompt(input: ExecutorPromptInput & { collaborationMode?: ModeKind }): string {
+  const sections = taskSections(input);
+  if (input.collaborationMode === "plan") {
+    sections.push(
+      "", "## Plan only",
+      "Explore the workspace and give the shortest concrete plan covering the requested changes and real verification commands. Avoid speculative phases, defensive scaffolding and imagined risks.",
+      "Resolve routine engineering choices yourself. Ask only about genuine product, business or destructive ambiguities or secrets.",
+    );
+  } else {
+    sections.push("", "## Execution", "Implement the scoped request, run real verification and report exact results without pausing for routine confirmation.");
+  }
+  return sections.join("\n");
+}
+
+export function buildExecutorPrompt(input: ExecutorPromptInput): string {
+  const sections = taskSections(input);
   sections.push(
     "",
     "## Execution Discipline",

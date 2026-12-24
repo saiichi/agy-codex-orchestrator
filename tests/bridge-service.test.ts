@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BridgeService } from "../src/bridge-service.js";
 import type {
@@ -16,7 +18,9 @@ import type {
   TurnStartParams,
 } from "../src/codex/protocol.js";
 import { loadConfig } from "../src/config.js";
-import { SessionRegistry } from "../src/storage/registry.js";
+import { createMcpServer } from "../src/index.js";
+import { MONITOR_DEVELOPER_INSTRUCTIONS } from "../src/workflow/prompts.js";
+import { computeReceiptHash, SessionRegistry } from "../src/storage/registry.js";
 import { ThreadMonitor } from "../src/workflow/monitor.js";
 
 class MockCodexClient implements CodexClient {
@@ -90,12 +94,12 @@ class MockCodexClient implements CodexClient {
       sandbox: params.sandbox ?? undefined,
       turns: [],
     });
-    return { thread: { id, cwd: params.cwd ?? undefined, projectId: params.projectId ?? undefined } };
+    return { model: "start-model", reasoningEffort: "medium", thread: { id, cwd: params.cwd ?? undefined, projectId: params.projectId ?? undefined } };
   }
 
   async threadResume(params: { threadId: string }) {
     const t = this.threads.get(params.threadId);
-    return { thread: { id: params.threadId, cwd: t?.cwd, projectId: t?.projectId } };
+    return { model: "resume-model", reasoningEffort: "high", thread: { id: params.threadId, cwd: t?.cwd, projectId: t?.projectId } };
   }
 
   async threadRead(params: { threadId: string }) {
@@ -207,6 +211,239 @@ describe("BridgeService end-to-end orchestration", () => {
     monitor.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
+
+  it("retries project creation once with a fresh key only for a deleted project", async () => {
+    const create = vi.spyOn(mockClient, "projectCreate")
+      .mockRejectedValueOnce(new Error("Idempotency key refers to deleted project"));
+    const result = await service.workspaceEnsure({ workspacePath: workspaceDir });
+    expect(result.created).toBe(true);
+    expect(create).toHaveBeenCalledTimes(2);
+    const first = create.mock.calls[0]![0];
+    expect(create.mock.calls[1]![0]).toEqual({
+      ...first,
+      idempotencyKey: expect.stringMatching(new RegExp(`^${first.idempotencyKey}-[a-z0-9]+-[a-f0-9]{4}$`)),
+    });
+  });
+
+  it.each([
+    ["project unavailable", 1],
+    ["idempotency key refers to deleted project", 2],
+  ] as const)("propagates %s after %i attempt(s)", async (message, attempts) => {
+    const error = new Error(message);
+    const create = vi.spyOn(mockClient, "projectCreate").mockRejectedValue(error);
+    await expect(service.workspaceEnsure({ workspacePath: workspaceDir })).rejects.toBe(error);
+    expect(create).toHaveBeenCalledTimes(attempts);
+  });
+
+  it("runs a monitor plan, switches back to execution and answers questions via MCP", async () => {
+    const start = vi.spyOn(mockClient, "threadStart");
+    const turns = vi.spyOn(mockClient, "turnStart");
+    const server = createMcpServer(service);
+    const client = new Client({ name: "test", version: "1" });
+    const [front, back] = InMemoryTransport.createLinkedPair();
+    await server.connect(back);
+    await client.connect(front);
+    async function call(name: string, args: Record<string, unknown>) {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBeFalsy();
+      return JSON.parse((result.content as { text: string }[])[0]!.text);
+    }
+    try {
+      const input = { workspacePath: workspaceDir, title: "Parser", taskPacket: "Parse JSON" };
+      const { threadId, turnId, receiptHash } = await call("codex_task_start", {
+        ...input, workflowMode: "monitor", collaborationMode: "plan",
+        lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: ["vendor"],
+      });
+      expect(mockClient.threads.get(threadId)?.name).toBe("[AGY][Monitor] Parser");
+      expect(registry.getThread(threadId)?.role).toBe("monitor");
+      expect(start.mock.calls[0]![0].developerInstructions).toBe(MONITOR_DEVELOPER_INSTRUCTIONS);
+      expect(turns.mock.calls[0]![0]).toMatchObject({
+        collaborationMode: {
+          mode: "plan",
+          settings: { model: "start-model", reasoning_effort: "medium", developer_instructions: null },
+        },
+        input: [{ text: expect.stringMatching(/Parse JSON[\s\S]*Keep API[\s\S]*vendor[\s\S]*Plan only/) }],
+      });
+      const plan = [{ step: "Test parser", status: "pending" }];
+      mockClient.emitNotification("turn/plan/updated", { threadId, turnId, plan, explanation: null });
+      mockClient.emitNotification("item/completed", { threadId, item: { type: "plan", text: "Implement parser" } });
+      mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+      expect(await call("codex_task_wait", { threadId })).toMatchObject({
+        wakeReason: "turn_completed", planText: "Implement parser", planSteps: plan,
+        codexDeepLink: `codex://threads/${threadId}`, watchdogAlerts: [],
+      });
+      await call("codex_task_continue", { threadId, instruction: "Implement", collaborationMode: "default" });
+      expect(turns.mock.calls[1]![0].collaborationMode).toEqual({
+        mode: "default",
+        settings: { model: "resume-model", reasoning_effort: "high", developer_instructions: MONITOR_DEVELOPER_INSTRUCTIONS },
+      });
+      mockClient.emitServerRequest(42, "item/tool/requestUserInput", {
+        threadId, itemId: "questions", isBlocking: false,
+        questions: [{ id: "q", question: "Should I run tests?", isSecret: false }],
+      });
+      const snapshot = await call("codex_task_wait", { threadId });
+      expect(snapshot.planText).toBeUndefined();
+      expect(snapshot.planSteps).toBeUndefined();
+      expect(snapshot.pendingUserInputs[0]).not.toHaveProperty("rpcId");
+      expect(snapshot.pendingUserInputs[0]).toMatchObject({ isBlocking: false, looksLikePermissionSeeking: true });
+      expect(new SessionRegistry(dataDir).getThread(threadId)?.status).toBe("waiting_input");
+      expect((await call("codex_task_start", {
+        ...input, workflowMode: "monitor", collaborationMode: "plan",
+        lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: ["vendor"],
+      }))).toMatchObject({ receiptHash, deduplicated: true });
+      expect(await call("codex_task_respond_input", {
+        threadId, requestId: "questions", answers: { q: ["Yes", "Run tests"] },
+      })).toEqual({ resolved: true, threadId, requestId: "questions" });
+      expect(mockClient.serverResponses.get(42)).toEqual({ answers: { q: { answers: ["Yes", "Run tests"] } } });
+      expect(new SessionRegistry(dataDir).getThread(threadId)?.status).toBe("running");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("deduplicates persisted legacy receipts only for default modes", async () => {
+    const input = {
+      workspacePath: fs.realpathSync(workspaceDir), title: "Parser", taskPacket: "Parse JSON",
+      lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: ["vendor"],
+    };
+    const receiptHash = computeReceiptHash(input);
+    const { threadId } = await service.taskStart(input);
+    registry.updateThread(threadId, (rec) => ({ ...rec, receiptHash }));
+    const legacy = { threadId, receiptHash, deduplicated: true };
+    expect(await service.taskStart(input)).toMatchObject(legacy);
+    expect(await service.taskStart({ ...input, workflowMode: "architect", collaborationMode: "default" }))
+      .toMatchObject(legacy);
+    const monitor = await service.taskStart({ ...input, workflowMode: "monitor" });
+    const plan = await service.taskStart({ ...input, collaborationMode: "plan" });
+    expect(new Set([receiptHash, monitor.receiptHash, plan.receiptHash]).size).toBe(3);
+  });
+
+  it("separates mode receipts, honors overrides and rejects missing collaboration models", async () => {
+    const input = { workspacePath: workspaceDir, title: "Parser", taskPacket: "Test" };
+    const turns = vi.spyOn(mockClient, "turnStart");
+    const exec = await service.taskStart(input);
+    const monitor = await service.taskStart({ ...input, workflowMode: "monitor", collaborationMode: "default" });
+    const plan = await service.taskStart({ ...input, workflowMode: "monitor", collaborationMode: "plan", model: "custom", effort: "low" });
+    expect(new Set([exec.receiptHash, monitor.receiptHash, plan.receiptHash]).size).toBe(3);
+    expect(turns.mock.calls[0]![0].collaborationMode).toBeUndefined();
+    expect(turns.mock.calls[2]![0].collaborationMode?.settings).toMatchObject({ model: "custom", reasoning_effort: "low" });
+    await expect(service.taskStart({ ...input, collaborationMode: "plan", model: "" })).rejects.toThrow(/model/);
+    expect(turns).toHaveBeenCalledTimes(3);
+  });
+
+  it("sleeps through progress and auto-approval, waking for input, permissions and completion", async () => {
+    const { threadId, turnId } = await service.taskStart({
+      workspacePath: workspaceDir, title: "Fix", taskPacket: "Fix", workflowMode: "monitor",
+    });
+    const params = { threadId, turnId };
+    const woke = vi.fn();
+    const waiting = service.taskWait({ threadId, includeDiff: true }).then((s) => { woke(s); return s; });
+    const command = { type: "commandExecution", command: "npm test", exitCode: 0 };
+    mockClient.emitNotification("item/started", { ...params, item: command });
+    mockClient.emitServerRequest(1, "item/commandExecution/requestApproval", { ...params, command: command.command });
+    mockClient.emitNotification("item/completed", { ...params, item: command });
+    mockClient.emitNotification("item/completed", { ...params, item: { type: "fileChange", changes: [{ path: "file" }] } });
+    mockClient.emitNotification("turn/diff/updated", { ...params, diff: "+line" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(woke).not.toHaveBeenCalled();
+    mockClient.emitServerRequest(2, "item/tool/requestUserInput", {
+      ...params, itemId: "ask", isBlocking: true, questions: [{ id: "q", question: "Should I proceed?", isSecret: true }],
+    });
+    expect(await waiting).toMatchObject({
+      wakeReason: "input_requested", status: "waiting_input", diffSummary: "+line",
+      pendingUserInputs: [{ hasSecretQuestion: true, looksLikePermissionSeeking: false }],
+      executedCommands: [{ command: "npm test", exitCode: 0 }],
+    });
+    expect(() => service.taskRespondInput({ threadId, requestId: "ask" })).toThrow(/answers/);
+    mockClient.emitNotification("serverRequest/resolved", { threadId, requestId: 2 });
+    expect(registry.getThread(threadId)?.status).toBe("running");
+    const approval = service.taskWait({ threadId });
+    const permissions = { fileSystem: { write: ["src"] } };
+    mockClient.emitServerRequest(3, "item/permissions/requestApproval", { ...params, itemId: "grant", permissions });
+    expect(await approval).toMatchObject({
+      wakeReason: "approval_requested", pendingApprovals: [{ kind: "permissions", permissions, riskLevel: "needs_monitor" }],
+    });
+    expect(new SessionRegistry(dataDir).getThread(threadId)?.status).toBe("waiting_approval");
+    service.taskApprove({ threadId, requestId: "grant", decision: "acceptForSession" });
+    expect(mockClient.serverResponses.get(3)).toEqual({ permissions, scope: "session" });
+    expect(registry.getThread(threadId)?.status).toBe("running");
+    const done = service.taskWait({ threadId });
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+    expect(await done).toMatchObject({
+      wakeReason: "turn_completed", status: "completed", watchdogAlerts: [{ code: "unverified_completion" }],
+    });
+  }, 3000);
+
+  it.each(["form", "url", "openai/userVerification"])("routes %s elicitation with concurrent approvals", async (mode) => {
+    const { threadId } = await service.taskStart({ workspacePath: workspaceDir, title: "Fix", taskPacket: "Fix" });
+    const pending = service.taskWait({ threadId });
+    mockClient.emitServerRequest(10, "mcpServer/elicitation/request", {
+      threadId, mode, serverName: "tools", message: "Confirm", requestedSchema: { type: "object" },
+    });
+    expect(await pending).toMatchObject({
+      wakeReason: "input_requested",
+      pendingUserInputs: [{ requestId: "10", mode, serverName: "tools", hasSecretQuestion: mode !== "form", looksLikePermissionSeeking: false }],
+    });
+    mockClient.emitServerRequest(11, "item/fileChange/requestApproval", { threadId, itemId: "file" });
+    mockClient.emitServerRequest(12, "item/permissions/requestApproval", { threadId, itemId: "net", permissions: { network: {} } });
+    expect(registry.getThread(threadId)?.status).toBe("waiting_input");
+    service.taskApprove({ threadId, requestId: "net", decision: "decline" });
+    expect(mockClient.serverResponses.get(12)).toEqual({ permissions: {}, scope: "turn" });
+    expect(() => service.taskRespondInput({ threadId, requestId: "10" })).toThrow(/elicitationAction/);
+    const action = mode === "form" ? "accept" : "cancel";
+    service.taskRespondInput({ threadId, requestId: "10", elicitationAction: action, elicitationContent: { ok: true } });
+    expect(mockClient.serverResponses.get(10)).toEqual({ action, content: action === "accept" ? { ok: true } : null, _meta: null });
+    expect(registry.getThread(threadId)?.status).toBe("waiting_approval");
+    mockClient.emitNotification("serverRequest/resolved", { threadId, requestId: 11 });
+    expect(new SessionRegistry(dataDir).getThread(threadId)?.status).toBe("running");
+    expect(await service.taskStatus({ threadId })).toMatchObject({ pendingUserInputs: [], pendingApprovals: [] });
+  }, 3000);
+
+  it("ignores a late RPC resolution that collides with an unrelated input item ID", async () => {
+    const { threadId } = await service.taskStart({ workspacePath: workspaceDir, title: "Fix", taskPacket: "Fix" });
+    mockClient.emitServerRequest(2, "item/fileChange/requestApproval", { threadId, itemId: "file" });
+    service.taskApprove({ threadId, requestId: "file", decision: "accept" });
+    mockClient.emitServerRequest(5, "item/tool/requestUserInput", {
+      threadId, itemId: "2", isBlocking: true, questions: [{ id: "q", question: "Continue?", isSecret: false }],
+    });
+    mockClient.emitNotification("serverRequest/resolved", { threadId, requestId: 2 });
+    expect(await service.taskStatus({ threadId })).toMatchObject({
+      status: "waiting_input", pendingUserInputs: [{ requestId: "2" }],
+    });
+    service.taskRespondInput({ threadId, requestId: "2", answers: { q: ["Yes"] } });
+    expect(mockClient.serverResponses.get(5)).toEqual({ answers: { q: { answers: ["Yes"] } } });
+  });
+
+  it("clears both queues on interruption and ignores late responses", async () => {
+    const { threadId, turnId } = await service.taskStart({ workspacePath: workspaceDir, title: "Fix", taskPacket: "Fix" });
+    mockClient.emitServerRequest(21, "unknown/request", { threadId });
+    expect(await service.taskWait({ threadId })).toMatchObject({
+      wakeReason: "approval_requested",
+      pendingApprovals: [{ kind: "other", riskLevel: "high_risk_escalate" }],
+    });
+    mockClient.emitServerRequest(22, "mcpServer/elicitation/request", { threadId, mode: "url", serverName: "tools" });
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId, status: "interrupted" } });
+    mockClient.emitNotification("serverRequest/resolved", { threadId, requestId: 21 });
+    expect(service.taskRespondInput({ threadId, requestId: "22", elicitationAction: "cancel" }).resolved).toBe(false);
+    expect(await service.taskWait({ threadId })).toMatchObject({
+      wakeReason: "turn_interrupted", pendingApprovals: [], pendingUserInputs: [],
+    });
+    expect(registry.getThread(threadId)?.status).toBe("interrupted");
+  });
+
+  it.each(["waiting_input", "waiting_approval"])("returns sync starts immediately on %s", async (status) => {
+    const result = service.taskStart({ workspacePath: workspaceDir, title: "Fix", taskPacket: "Fix", mode: "sync" });
+    await new Promise((resolve) => setImmediate(resolve));
+    const [threadId] = mockClient.threads.keys();
+    if (status === "waiting_input") {
+      mockClient.emitServerRequest(1, "item/tool/requestUserInput", { threadId, itemId: "ask", isBlocking: true, questions: [] });
+    } else {
+      mockClient.emitServerRequest(1, "item/commandExecution/requestApproval", { threadId, itemId: "push", command: "git push" });
+    }
+    expect(await result).toMatchObject({ threadId, status });
+    expect(registry.getThread(threadId!)?.status).toBe(status);
+  }, 3000);
 
   it("groups executor and reviewer threads in the ensured Desktop project", async () => {
     const db = new DatabaseSync(path.join(tmpRoot, ".codex-global-state.sqlite"));

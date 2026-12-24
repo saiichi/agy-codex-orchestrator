@@ -51,7 +51,7 @@ try {
   const convId = payload.conversationId;
   const active = Object.values(reg.threads || {}).filter(
     (t) =>
-      (t.status === "running" || t.status === "waiting_approval") &&
+      (t.status === "running" || t.status === "waiting_approval" || t.status === "waiting_input") &&
       convId &&
       t.agyConversationId === convId,
   );
@@ -62,7 +62,7 @@ try {
     process.stdout.write(
       JSON.stringify({
         decision: "continue",
-        reason: `Active Codex task(s) from this conversation are still open: ${summary}. Check status with codex_task_status or explicitly report their live status and deep links to the user.`,
+        reason: `Active Codex task(s) from this conversation are still open: ${summary}. In Monitor Mode resume codex_task_wait silently. Otherwise check codex_task_status or report their live status and deep links to the user.`,
       }) + "\n",
     );
     process.exit(0);

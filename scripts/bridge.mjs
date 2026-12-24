@@ -7244,12 +7244,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs6, exportName) {
+    function addFormats(ajv, list, fs7, exportName) {
       var _a;
       var _b;
       (_a = (_b = ajv.opts.code).formats) !== null && _a !== void 0 ? _a : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs6[f]);
+        ajv.addFormat(f, fs7[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -7258,7 +7258,7 @@ var require_dist = __commonJS({
 });
 
 // src/index.ts
-import fs5 from "node:fs";
+import fs6 from "node:fs";
 import { pathToFileURL } from "node:url";
 
 // node_modules/zod/v3/external.js
@@ -21741,11 +21741,18 @@ async function ensureWorkspaceProject(client, registry2, rawWorkspacePath, optio
   if (!matched) {
     const baseName = options.projectName?.trim() || path2.basename(workspacePath);
     const idempotencyKey = `agy-ws:${crypto2.createHash("sha256").update(workspacePath).digest("hex").slice(0, 16)}`;
-    const createRes = await client.projectCreate({
+    const params = {
       name: baseName,
       roots: [{ path: workspacePath }],
       metadata: { managed_by: "agy-codex-orchestrator" },
       idempotencyKey
+    };
+    const createRes = await client.projectCreate(params).catch((error2) => {
+      if (!/idempotency key refers to deleted project/i.test(error2.message)) throw error2;
+      return client.projectCreate({
+        ...params,
+        idempotencyKey: `${idempotencyKey}-${Date.now().toString(36)}-${crypto2.randomBytes(2).toString("hex")}`
+      });
     });
     const projectObj = createRes.project ?? {
       id: createRes.id ?? "",
@@ -22240,6 +22247,14 @@ var EXECUTOR_DEVELOPER_INSTRUCTIONS = [
   "4. DIRECT EXECUTION: Write real code and run the requested verification commands inside your workspace-write sandbox. Do not stall with timid pseudocode or fake mocks when real execution is permitted.",
   "5. CONCISE HANDOFF: End with a brief summary listing changed files, exact verification commands and results, and any concrete risks."
 ].join("\n");
+var MONITOR_DEVELOPER_INSTRUCTIONS = [
+  "In Monitor Mode you own the whole engineering loop in the workspace. Explore, plan concisely, implement directly and verify the result.",
+  "Validate only at external trust boundaries. Trust typed internal invariants and fail fast. Avoid redundant null checks, silent catches, speculative abstractions, compatibility shims and unrelated refactors.",
+  "Keep the plan minimal and concrete. Omit speculative phases and hypothetical risk padding.",
+  "Proceed with routine in-scope edits and tests without asking permission or hedging. Request input only for genuine product, business or destructive ambiguities, or secrets. Respect required approvals.",
+  "Run the real build, typecheck, lint and test commands. Fix failures before finishing. Never mock away core behavior or skip failing tests.",
+  "Hand off concisely with changed files, exact verification commands and results, and genuine blockers."
+].join("\n");
 var REVIEWER_DEVELOPER_INSTRUCTIONS = [
   "You are the Independent Codex Code Reviewer in strict read-only mode.",
   "Review ONLY the changed code against the Spec and Locked Decisions.",
@@ -22328,7 +22343,7 @@ var REVIEW_OUTPUT_SCHEMA = {
     verification_notes: { type: "string" }
   }
 };
-function buildExecutorPrompt(input) {
+function taskSections(input) {
   const sections = [`# Task: ${input.title}`, "", input.taskPacket.trim()];
   if (input.lockedDecisions && input.lockedDecisions.length > 0) {
     sections.push(
@@ -22346,6 +22361,24 @@ function buildExecutorPrompt(input) {
       sections.push(`- **Out-of-Scope (Do Not Touch)**: ${input.scopeOut.join(", ")}`);
     }
   }
+  return sections;
+}
+function buildMonitorPrompt(input) {
+  const sections = taskSections(input);
+  if (input.collaborationMode === "plan") {
+    sections.push(
+      "",
+      "## Plan only",
+      "Explore the workspace and give the shortest concrete plan covering the requested changes and real verification commands. Avoid speculative phases, defensive scaffolding and imagined risks.",
+      "Resolve routine engineering choices yourself. Ask only about genuine product, business or destructive ambiguities or secrets."
+    );
+  } else {
+    sections.push("", "## Execution", "Implement the scoped request, run real verification and report exact results without pausing for routine confirmation.");
+  }
+  return sections.join("\n");
+}
+function buildExecutorPrompt(input) {
+  const sections = taskSections(input);
   sections.push(
     "",
     "## Execution Discipline",
@@ -22448,21 +22481,37 @@ var BridgeService = class {
       threadId
     });
   }
+  collaborationMode(input, thread, instructions) {
+    if (!input.collaborationMode) return;
+    const model = input.model ?? thread.model ?? this.config.defaultModel;
+    if (!model?.trim()) throw new Error("collaborationMode requires a model. Set model or AGY_CODEX_DEFAULT_MODEL.");
+    return {
+      mode: input.collaborationMode,
+      settings: {
+        model,
+        reasoning_effort: input.effort ?? thread.reasoningEffort ?? this.config.defaultEffort ?? null,
+        developer_instructions: input.collaborationMode === "plan" ? null : instructions
+      }
+    };
+  }
   async taskStart(input) {
     const ws = await ensureWorkspaceProject(this.client, this.registry, input.workspacePath, {
       openInApp: input.openInApp
     });
+    const isMonitor = input.workflowMode === "monitor";
     const receiptHash = computeReceiptHash({
       workspacePath: ws.workspacePath,
       title: input.title,
       taskPacket: input.taskPacket,
+      ...isMonitor && { workflowMode: input.workflowMode },
+      ...input.collaborationMode === "plan" && { collaborationMode: input.collaborationMode },
       lockedDecisions: input.lockedDecisions ?? [],
       scopeIn: input.scopeIn ?? [],
       scopeOut: input.scopeOut ?? []
     });
     if (!input.allowDuplicate) {
       const existing = this.registry.findByReceiptHash(ws.workspacePath, receiptHash);
-      if (existing && (existing.status === "running" || existing.status === "waiting_approval")) {
+      if (existing && ["running", "waiting_input", "waiting_approval"].includes(existing.status)) {
         return {
           deduplicated: true,
           threadId: existing.threadId,
@@ -22477,33 +22526,29 @@ var BridgeService = class {
     }
     const worktreePath = input.useWorktree ? createIsolatedWorktree(ws.workspacePath, input.title) : void 0;
     const effectiveCwd = worktreePath ?? ws.workspacePath;
-    const threadTitle = `[AGY][Exec] ${input.title}`;
+    const threadTitle = isMonitor ? `[AGY][Monitor] ${input.title}` : `[AGY][Exec] ${input.title}`;
+    const developerInstructions = isMonitor ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
     const threadRes = await this.client.threadStart({
       cwd: effectiveCwd,
       projectId: ws.codexProjectId,
       model: input.model ?? this.config.defaultModel ?? null,
       sandbox: input.sandbox ?? "workspace-write",
       approvalPolicy: input.approvalPolicy ?? "on-request",
-      developerInstructions: EXECUTOR_DEVELOPER_INSTRUCTIONS,
+      developerInstructions,
       threadSource: "user",
       ephemeral: false
     });
     const threadId = threadRes.thread.id;
     this.syncDesktopThread(ws, threadId);
     await this.client.threadSetName({ threadId, name: threadTitle });
-    const promptText = buildExecutorPrompt({
-      title: input.title,
-      taskPacket: input.taskPacket,
-      lockedDecisions: input.lockedDecisions,
-      scopeIn: input.scopeIn,
-      scopeOut: input.scopeOut
-    });
+    const promptText = isMonitor ? buildMonitorPrompt(input) : buildExecutorPrompt(input);
+    const collaborationMode = this.collaborationMode(input, threadRes, developerInstructions);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     this.registry.upsertThread({
       threadId,
       workspacePath: ws.workspacePath,
       projectId: ws.codexProjectId,
-      role: "executor",
+      role: isMonitor ? "monitor" : "executor",
       title: threadTitle,
       agyConversationId: input.agyConversationId,
       worktreePath,
@@ -22524,6 +22569,7 @@ var BridgeService = class {
     const turnRes = await this.client.turnStart({
       threadId,
       input: [{ type: "text", text: promptText }],
+      collaborationMode,
       effort: input.effort ?? this.config.defaultEffort ?? null
     });
     const turnId = turnRes.turn.id;
@@ -22532,6 +22578,7 @@ var BridgeService = class {
       threadId,
       turnId,
       workspacePath: effectiveCwd,
+      collaborationMode: input.collaborationMode ?? "default",
       scopeIn: input.scopeIn,
       scopeOut: input.scopeOut
     });
@@ -22553,6 +22600,11 @@ var BridgeService = class {
         summary: snapshot.lastMessage,
         modifiedFiles: snapshot.modifiedFiles,
         pendingApprovals: snapshot.pendingApprovals,
+        pendingUserInputs: snapshot.pendingUserInputs,
+        planText: snapshot.planText,
+        planSteps: snapshot.planSteps,
+        asyncQuestions: snapshot.asyncQuestions,
+        executedCommands: snapshot.executedCommands,
         watchdogAlerts: snapshot.watchdogAlerts
       };
     }
@@ -22602,13 +22654,16 @@ var BridgeService = class {
       }
     } catch {
     }
-    await this.client.threadResume({
+    const resumeRes = await this.client.threadResume({
       threadId: input.threadId,
-      cwd: existing?.worktreePath ?? existing?.workspacePath ?? null
+      cwd: existing?.worktreePath ?? existing?.workspacePath ?? null,
+      model: input.model
     });
+    const instructions = existing?.role === "monitor" ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
     const turnRes = await this.client.turnStart({
       threadId: input.threadId,
       input: [{ type: "text", text: input.instruction }],
+      collaborationMode: this.collaborationMode(input, resumeRes, instructions),
       effort: input.effort ?? this.config.defaultEffort ?? null
     });
     const turnId = turnRes.turn.id;
@@ -22622,6 +22677,7 @@ var BridgeService = class {
       threadId: input.threadId,
       turnId,
       workspacePath: existing?.worktreePath ?? existing?.workspacePath ?? process.cwd(),
+      collaborationMode: input.collaborationMode ?? "default",
       scopeIn: existing?.scopeIn,
       scopeOut: existing?.scopeOut
     });
@@ -22641,6 +22697,11 @@ var BridgeService = class {
         summary: snapshot.lastMessage,
         modifiedFiles: snapshot.modifiedFiles,
         pendingApprovals: snapshot.pendingApprovals,
+        pendingUserInputs: snapshot.pendingUserInputs,
+        planText: snapshot.planText,
+        planSteps: snapshot.planSteps,
+        asyncQuestions: snapshot.asyncQuestions,
+        executedCommands: snapshot.executedCommands,
         watchdogAlerts: snapshot.watchdogAlerts
       };
     }
@@ -22664,6 +22725,15 @@ var BridgeService = class {
       ...snapshot,
       codexDeepLink: codexDeepLink(input.threadId)
     };
+  }
+  async taskWait(input) {
+    const snapshot = await this.monitor.waitForAttention(input.threadId, input.waitSeconds, input.includeDiff);
+    return { ...snapshot, codexDeepLink: codexDeepLink(input.threadId) };
+  }
+  taskRespondInput(input) {
+    const { threadId, requestId } = input;
+    const resolved = this.monitor.resolveUserInput(threadId, requestId, input);
+    return { resolved, threadId, requestId };
   }
   async taskSteer(input) {
     const res = await this.client.turnSteer({
@@ -23230,6 +23300,7 @@ function loadConfig(env = process.env) {
 import path6 from "node:path";
 
 // src/workflow/approval-router.ts
+import fs5 from "node:fs";
 import path5 from "node:path";
 var HIGH_RISK_COMMAND_PATTERNS = [
   { pattern: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b/, reason: "Destructive recursive delete (rm -rf)" },
@@ -23252,6 +23323,44 @@ var SAFE_COMMAND_PREFIXES = [
 function isPathInsideWorkspace(targetPath, workspacePath) {
   const rel = path5.relative(workspacePath, targetPath);
   return rel === "" || !rel.startsWith("..") && !path5.isAbsolute(rel);
+}
+function classifyPermissionsApproval(permissions, cwd, workspacePath) {
+  if (permissions.network) {
+    return { level: "high_risk_escalate", reason: "Network permission escalation requires user confirmation" };
+  }
+  const root = path5.resolve(workspacePath);
+  const base = path5.resolve(root, cwd ?? ".");
+  function insideWorkspace(target) {
+    if (!isPathInsideWorkspace(target, root)) return false;
+    let ancestor = target;
+    while (ancestor !== root && !fs5.existsSync(ancestor)) ancestor = path5.dirname(ancestor);
+    return ancestor === root || isPathInsideWorkspace(fs5.realpathSync(ancestor), fs5.realpathSync(root));
+  }
+  if (!insideWorkspace(base)) {
+    return { level: "high_risk_escalate", reason: `Permission cwd (${base}) is outside the workspace` };
+  }
+  const fileSystem = permissions.fileSystem;
+  const paths = [];
+  for (const list of [fileSystem?.read, fileSystem?.write]) {
+    if (Array.isArray(list)) paths.push(...list);
+  }
+  if (Array.isArray(fileSystem?.entries)) {
+    for (const { path: target } of fileSystem.entries) {
+      if (target.type === "path") paths.push(target.path);
+      else if (target.type === "glob_pattern") paths.push(target.pattern);
+      else if (target.type === "special" && target.value.kind === "project_roots") {
+        paths.push(path5.resolve(workspacePath, target.value.subpath ?? "."));
+      } else {
+        return { level: "high_risk_escalate", reason: "Permission target is not limited to the workspace" };
+      }
+    }
+  }
+  for (const target of paths) {
+    if (!insideWorkspace(path5.resolve(base, target))) {
+      return { level: "high_risk_escalate", reason: `Permission path (${target}) is outside the workspace` };
+    }
+  }
+  return { level: "needs_monitor", reason: "Filesystem permissions requested inside workspace" };
 }
 function classifyCommandApproval(command, cwd, workspacePath) {
   const trimmed = (command ?? "").trim();
@@ -23300,6 +23409,24 @@ function classifyFileChangeApproval(grantRoot, workspacePath) {
 
 // src/workflow/monitor.ts
 var MAX_BUFFERED_EVENTS = 250;
+function looksLikePermissionSeeking(text) {
+  return /\b(?:should|shall|can|may) (?:i|we) (?:go ahead|proceed|continue|start|implement|apply|make changes|edit|modify|run|test|build|verify)\b/i.test(text) || /\b(?:do you want|would you like) me to (?:proceed|continue|implement|apply|edit|modify|run|test|build|verify)\b/i.test(text) || /\b(?:please confirm (?:whether|before)|waiting for your (?:approval|confirmation)|let me know if (?:you want me to|i should) (?:continue|proceed|run)|(?:proceed|continue|run (?:the )?tests)\s*\?)/i.test(text) || /(?:是否|可以|需要|要不要|要我|请确认|能否).{0,12}(?:继续|开始|实施|执行|实现|修改|编辑|运行|跑测|测试|验证)|(?:继续|执行|跑测试)(?:吗|么)[？?]|等待.{0,4}确认/.test(text);
+}
+function countSwallowingCatches(diff) {
+  let count = 0;
+  for (const match of diff.matchAll(/^\+\s*(?:}\s*)?catch\b[^{\n]*\{((?:[^\n}]|\n\+)*)}/gm)) {
+    const body = match[1].replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|\n\+/g, " ").trim();
+    const onlyReturn = /^return\b[^;]*;?$/.test(body) && !/\b(?:throw|(?:log|error|warn)\s*\()/.test(body);
+    if (!body || onlyReturn) count++;
+  }
+  return count;
+}
+function isVerificationCommand({ command }) {
+  return command.split(/[;&|\n]|-l?c\s+['"]?/).some((part) => {
+    const cmd = part.trim().replace(/^(?:\w+=\S+\s+)*(?:[\w./-]+\/)?/, "");
+    return /^(?:npm|yarn|pnpm|bun|deno|cargo|go|swift|make|gradle|mvn|dotnet)\s+(?:run\s+)?(?:test|check|verify|validate|build|lint|typecheck|clippy)\b/i.test(cmd) || /^(?:npx\s+|python3?\s+-m\s+)?(?:pytest|unittest|vitest|jest|tsc|eslint|ruff|mypy)\b/i.test(cmd) || /^(?:node\s+--test|(?:test|verify|build|lint|typecheck)\.sh)\b/i.test(cmd);
+  });
+}
 function matchesScopePattern(filePath, patterns, workspacePath) {
   const rel = path6.isAbsolute(filePath) ? path6.relative(workspacePath, filePath) : filePath.replace(/^\.\//, "");
   return patterns.some((raw) => {
@@ -23330,36 +23457,33 @@ var ThreadMonitor = class {
     this.unsubReq();
   }
   registerActiveTurn(params) {
-    let state = this.states.get(params.threadId);
-    if (!state) {
-      state = {
-        threadId: params.threadId,
-        workspacePath: params.workspacePath,
-        scopeIn: params.scopeIn ?? [],
-        scopeOut: params.scopeOut ?? [],
-        status: "running",
-        activeTurnId: params.turnId,
-        nextSeq: 1,
-        events: [],
-        pendingApprovals: /* @__PURE__ */ new Map(),
-        modifiedFiles: /* @__PURE__ */ new Set(),
-        lastEventAtMs: Date.now(),
-        consecutiveFailures: { signature: "", count: 0 },
-        overDefenseTryCatchAdditions: 0,
-        waiters: /* @__PURE__ */ new Set(),
-        completionWaiters: /* @__PURE__ */ new Set()
-      };
-      this.states.set(params.threadId, state);
-    } else {
-      state.workspacePath = params.workspacePath;
-      if (params.scopeIn) state.scopeIn = params.scopeIn;
-      if (params.scopeOut) state.scopeOut = params.scopeOut;
-      state.status = "running";
-      state.activeTurnId = params.turnId;
-      state.errorMessage = void 0;
-      state.lastEventAtMs = Date.now();
-      state.consecutiveFailures = { signature: "", count: 0 };
-    }
+    const previous = this.states.get(params.threadId);
+    const state = {
+      threadId: params.threadId,
+      workspacePath: params.workspacePath,
+      scopeIn: params.scopeIn ?? previous?.scopeIn ?? [],
+      scopeOut: params.scopeOut ?? previous?.scopeOut ?? [],
+      status: "running",
+      activeTurnId: params.turnId,
+      activeCollaborationMode: params.collaborationMode ?? "default",
+      nextSeq: previous?.nextSeq ?? 1,
+      events: previous?.events ?? [],
+      modifiedFiles: previous?.modifiedFiles ?? /* @__PURE__ */ new Set(),
+      tokenUsage: previous?.tokenUsage,
+      pendingApprovals: /* @__PURE__ */ new Map(),
+      pendingUserInputs: /* @__PURE__ */ new Map(),
+      executedCommands: [],
+      turnModifiedFiles: /* @__PURE__ */ new Set(),
+      lastEventAtMs: Date.now(),
+      consecutiveFailures: { signature: "", count: 0 },
+      overDefenseTryCatchAdditions: 0,
+      overDefenseSwallowingCatchAdditions: 0,
+      waiters: /* @__PURE__ */ new Set(),
+      attentionWaiters: /* @__PURE__ */ new Set(),
+      completionWaiters: /* @__PURE__ */ new Set()
+    };
+    this.states.set(params.threadId, state);
+    this.registry.updateThread(params.threadId, (rec) => ({ ...rec, status: "running" }));
     this.client.markTurnActive(1);
     this.pushEvent(state, "turn/started", `Turn ${params.turnId} started`);
   }
@@ -23381,15 +23505,40 @@ var ThreadMonitor = class {
     state.waiters.clear();
   }
   notifyCompletion(state) {
-    this.notifyWaiters(state);
     for (const wake of state.completionWaiters) wake();
     state.completionWaiters.clear();
+  }
+  notifyAttention(state) {
+    for (const wake of state.attentionWaiters) wake();
+    state.attentionWaiters.clear();
+    this.notifyCompletion(state);
+  }
+  updatePendingStatus(state) {
+    state.status = state.pendingUserInputs.size ? "waiting_input" : state.pendingApprovals.size ? "waiting_approval" : "running";
+    this.registry.updateThread(state.threadId, (rec) => ({ ...rec, status: state.status }));
   }
   handleNotification(method, params) {
     const threadId = typeof params?.threadId === "string" ? params.threadId : void 0;
     if (!threadId) return;
     const state = this.states.get(threadId);
     if (!state) return;
+    if (method === "serverRequest/resolved") {
+      const id = params?.requestId;
+      const requests = [...state.pendingApprovals.values(), ...state.pendingUserInputs.values()];
+      const pending = requests.find((p) => p.rpcId === id);
+      if (pending) {
+        if ("riskLevel" in pending) state.pendingApprovals.delete(pending.requestId);
+        else state.pendingUserInputs.delete(pending.requestId);
+        this.updatePendingStatus(state);
+        this.pushEvent(state, method, `Server resolved request ${pending.requestId}`);
+      }
+      return;
+    }
+    if (method === "turn/plan/updated") {
+      state.planSteps = params.plan;
+      this.pushEvent(state, method, `Plan updated (${state.planSteps.length} steps)`);
+      return;
+    }
     if (method === "turn/diff/updated") {
       const diff = typeof params?.diff === "string" ? params.diff : "";
       if (diff) {
@@ -23398,6 +23547,10 @@ var ThreadMonitor = class {
         state.overDefenseTryCatchAdditions = Math.max(
           state.overDefenseTryCatchAdditions,
           addedTryCount
+        );
+        state.overDefenseSwallowingCatchAdditions = Math.max(
+          state.overDefenseSwallowingCatchAdditions,
+          countSwallowingCatches(diff)
         );
         this.pushEvent(state, "turn/diff/updated", `Diff updated (${diff.split("\n").length} lines)`);
       }
@@ -23410,9 +23563,15 @@ var ThreadMonitor = class {
     if (method === "item/started" || method === "item/completed") {
       const item = params?.item;
       if (!item) return;
-      if (item.type === "agentMessage" && method === "item/completed" && item.text) {
+      if (item.type === "plan" && method === "item/completed") {
+        state.planText = item.text;
+        this.pushEvent(state, "plan", item.text ?? "");
+        return;
+      }
+      if (item.type === "agentMessage" && method === "item/completed") {
         state.lastMessage = item.text;
-        this.pushEvent(state, "agentMessage", item.text.slice(0, 240));
+        state.asyncQuestions = item.questions ?? void 0;
+        this.pushEvent(state, "agentMessage", (item.text ?? "").slice(0, 240));
         return;
       }
       if (item.type === "commandExecution") {
@@ -23420,9 +23579,12 @@ var ThreadMonitor = class {
         if (method === "item/started") {
           this.pushEvent(state, "command/started", `$ ${cmd}`);
         } else {
-          const exitCode = item.exitCode ?? 0;
+          const exitCode = item.exitCode ?? null;
+          const summary = { command: cmd, exitCode, status: item.status };
+          state.executedCommands.push(summary);
+          if (isVerificationCommand(summary)) state.lastVerificationAfterEdit = summary;
           this.pushEvent(state, "command/completed", `$ ${cmd} -> exit ${exitCode}`);
-          if (exitCode !== 0) {
+          if (exitCode !== null && exitCode !== 0) {
             const sig = cmd.trim().split(/\s+/).slice(0, 3).join(" ");
             if (state.consecutiveFailures.signature === sig) {
               state.consecutiveFailures.count += 1;
@@ -23436,8 +23598,12 @@ var ThreadMonitor = class {
         return;
       }
       if (item.type === "fileChange" && method === "item/completed") {
+        state.lastVerificationAfterEdit = void 0;
         const paths = (item.changes ?? []).map((c) => c.path).filter((p) => Boolean(p));
-        for (const p of paths) state.modifiedFiles.add(p);
+        for (const p of paths) {
+          state.modifiedFiles.add(p);
+          state.turnModifiedFiles.add(p);
+        }
         this.pushEvent(
           state,
           "fileChange",
@@ -23464,6 +23630,7 @@ var ThreadMonitor = class {
       }
       state.activeTurnId = void 0;
       state.pendingApprovals.clear();
+      state.pendingUserInputs.clear();
       this.client.markTurnActive(-1);
       this.registry.updateThread(threadId, (rec) => ({
         ...rec,
@@ -23471,10 +23638,15 @@ var ThreadMonitor = class {
         lastKnownTurnCount: rec.lastKnownTurnCount + 1
       }));
       this.pushEvent(state, "turn/completed", `Turn finished with status=${state.status}`);
-      this.notifyCompletion(state);
+      this.notifyAttention(state);
       void this.client.threadUnsubscribe({ threadId }).catch(() => {
       });
     }
+  }
+  requestAttention(state, type, summary) {
+    this.updatePendingStatus(state);
+    this.pushEvent(state, type, summary);
+    this.notifyAttention(state);
   }
   handleServerRequest(rpcId, method, params) {
     const threadId = typeof params?.threadId === "string" ? params.threadId : void 0;
@@ -23485,6 +23657,43 @@ var ThreadMonitor = class {
     const state = this.states.get(threadId);
     if (!state) {
       this.client.respondToServerRequest(rpcId, { decision: "decline" });
+      return;
+    }
+    const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (method === "item/tool/requestUserInput") {
+      const p = params;
+      const hasSecretQuestion = p.questions.some((q) => q.isSecret);
+      state.pendingUserInputs.set(p.itemId, {
+        requestId: p.itemId,
+        rpcId,
+        kind: "user_input",
+        isBlocking: p.isBlocking,
+        hasSecretQuestion,
+        looksLikePermissionSeeking: !hasSecretQuestion && p.questions.some((q) => looksLikePermissionSeeking(q.question)),
+        questions: p.questions,
+        createdAt
+      });
+      this.requestAttention(state, "input/requested", `Requested input for ${p.questions.length} question(s)`);
+      return;
+    }
+    if (method === "mcpServer/elicitation/request") {
+      const p = params;
+      const requestId2 = String(rpcId);
+      state.pendingUserInputs.set(requestId2, {
+        requestId: requestId2,
+        rpcId,
+        kind: "elicitation",
+        isBlocking: true,
+        hasSecretQuestion: p.mode === "openai/userVerification" || p.mode === "url",
+        looksLikePermissionSeeking: false,
+        serverName: p.serverName,
+        mode: p.mode,
+        message: p.message ?? [p.title, p.description].filter(Boolean).join("\n"),
+        url: p.url,
+        requestedSchema: p.requestedSchema,
+        createdAt
+      });
+      this.requestAttention(state, "input/requested", `Elicitation from ${p.serverName} (${p.mode})`);
       return;
     }
     if (method === "item/commandExecution/requestApproval") {
@@ -23509,10 +23718,9 @@ var ThreadMonitor = class {
         command: p.command ?? void 0,
         cwd: p.cwd ?? void 0,
         reason: p.reason ?? void 0,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        createdAt
       });
-      state.status = "waiting_approval";
-      this.pushEvent(
+      this.requestAttention(
         state,
         "approval/requested",
         `[${classification.level}] Command approval needed: ${p.command ?? "(unknown)"}`
@@ -23531,14 +23739,30 @@ var ThreadMonitor = class {
         riskReason: classification.reason,
         grantRoot: p.grantRoot ?? void 0,
         reason: p.reason ?? void 0,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        createdAt
       });
-      state.status = "waiting_approval";
-      this.pushEvent(
+      this.requestAttention(
         state,
         "approval/requested",
         `[${classification.level}] File change approval needed${p.grantRoot ? ` (${p.grantRoot})` : ""}`
       );
+      return;
+    }
+    if (method === "item/permissions/requestApproval") {
+      const p = params;
+      const classification = classifyPermissionsApproval(p.permissions, p.cwd, state.workspacePath);
+      state.pendingApprovals.set(p.itemId, {
+        requestId: p.itemId,
+        rpcId,
+        kind: "permissions",
+        riskLevel: classification.level,
+        riskReason: classification.reason,
+        permissions: p.permissions,
+        cwd: p.cwd ?? void 0,
+        reason: p.reason ?? void 0,
+        createdAt
+      });
+      this.requestAttention(state, "approval/requested", `[${classification.level}] ${classification.reason}`);
       return;
     }
     const requestId = String(rpcId);
@@ -23549,22 +23773,50 @@ var ThreadMonitor = class {
       riskLevel: "high_risk_escalate",
       riskReason: `Unhandled interactive server request: ${method}`,
       reason: method,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      createdAt
     });
-    state.status = "waiting_approval";
-    this.pushEvent(state, "approval/requested", `Interactive request ${method} awaits resolution`);
+    this.requestAttention(state, "approval/requested", `Interactive request ${method} awaits resolution`);
   }
   resolveApproval(threadId, requestId, decision) {
     const state = this.states.get(threadId);
     if (!state) return false;
     const pending = state.pendingApprovals.get(requestId);
     if (!pending) return false;
-    state.pendingApprovals.delete(requestId);
-    this.client.respondToServerRequest(pending.rpcId, { decision });
-    if (state.pendingApprovals.size === 0 && state.status === "waiting_approval") {
-      state.status = "running";
+    if (pending.kind === "permissions") {
+      this.client.respondToServerRequest(pending.rpcId, {
+        permissions: decision === "accept" || decision === "acceptForSession" ? pending.permissions ?? {} : {},
+        scope: decision === "acceptForSession" ? "session" : "turn"
+      });
+    } else {
+      this.client.respondToServerRequest(pending.rpcId, { decision });
     }
+    state.pendingApprovals.delete(requestId);
+    this.updatePendingStatus(state);
     this.pushEvent(state, "approval/resolved", `Approval ${requestId} -> ${decision}`);
+    return true;
+  }
+  resolveUserInput(threadId, requestId, response) {
+    const state = this.states.get(threadId);
+    if (!state) return false;
+    const pending = state.pendingUserInputs.get(requestId);
+    if (!pending) return false;
+    if (pending.kind === "user_input") {
+      if (!response.answers) throw new Error("answers is required for user_input requests");
+      this.client.respondToServerRequest(pending.rpcId, {
+        answers: Object.fromEntries(Object.entries(response.answers).map(([k, v]) => [k, { answers: v }]))
+      });
+    } else {
+      const action = response.elicitationAction;
+      if (!action) throw new Error("elicitationAction is required for elicitation requests");
+      this.client.respondToServerRequest(pending.rpcId, {
+        action,
+        content: action === "accept" ? response.elicitationContent ?? null : null,
+        _meta: null
+      });
+    }
+    state.pendingUserInputs.delete(requestId);
+    this.updatePendingStatus(state);
+    this.pushEvent(state, "input/resolved", `Resolved input ${requestId}`);
     return true;
   }
   computeWatchdogAlerts(state) {
@@ -23601,12 +23853,32 @@ var ThreadMonitor = class {
         message: `No new events for ${idleSec}s while turn is running`
       });
     }
-    if (state.overDefenseTryCatchAdditions >= 5) {
+    if (state.overDefenseTryCatchAdditions >= 4 || state.overDefenseSwallowingCatchAdditions >= 2) {
       alerts.push({
         code: "over_defense_signal",
         severity: "warning",
-        message: `Added ${state.overDefenseTryCatchAdditions} new try/catch blocks; verify executor is not adding redundant defensive boilerplate`
+        message: `Added ${state.overDefenseTryCatchAdditions} try blocks and ${state.overDefenseSwallowingCatchAdditions} silent catches. Check for unnecessary guards and swallowed errors.`
       });
+    }
+    if (state.status === "completed" && state.activeCollaborationMode !== "plan") {
+      if (state.asyncQuestions?.length || !state.turnModifiedFiles.size && looksLikePermissionSeeking(state.lastMessage ?? "")) {
+        alerts.push({
+          code: "defensive_hesitation",
+          severity: "warning",
+          message: "Turn ended with questions or a request to proceed. Resolve routine choices and continue."
+        });
+      }
+      if (state.turnModifiedFiles.size) {
+        const lastCheck = state.lastVerificationAfterEdit;
+        const passed = lastCheck?.exitCode === 0 && (!lastCheck.status || lastCheck.status === "completed");
+        if (!passed) {
+          alerts.push({
+            code: "unverified_completion",
+            severity: "warning",
+            message: lastCheck ? `Last verification did not pass (exit ${lastCheck.exitCode}, status ${lastCheck.status ?? "unknown"}): ${lastCheck.command}` : "No verification ran after the latest edit. Run real checks before handoff."
+          });
+        }
+      }
     }
     return alerts;
   }
@@ -23620,6 +23892,8 @@ var ThreadMonitor = class {
         nextSeq: 1,
         events: [],
         pendingApprovals: [],
+        pendingUserInputs: [],
+        executedCommands: [],
         watchdogAlerts: [],
         modifiedFiles: []
       };
@@ -23635,6 +23909,11 @@ var ThreadMonitor = class {
       nextSeq: state.nextSeq,
       events,
       pendingApprovals,
+      pendingUserInputs: Array.from(state.pendingUserInputs.values(), ({ rpcId: _omit, ...rest }) => rest),
+      planText: state.planText,
+      planSteps: state.planSteps,
+      asyncQuestions: state.asyncQuestions,
+      executedCommands: [...state.executedCommands],
       watchdogAlerts: this.computeWatchdogAlerts(state),
       modifiedFiles: Array.from(state.modifiedFiles),
       diffSummary: includeDiff ? state.diffText : void 0,
@@ -23647,39 +23926,47 @@ var ThreadMonitor = class {
     const boundedMs = Math.max(0, Math.min(60, waitSeconds)) * 1e3;
     const state = this.states.get(threadId);
     if (state && boundedMs > 0 && state.status === "running" && state.nextSeq - 1 <= sinceSeq && state.pendingApprovals.size === 0) {
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          state.waiters.delete(wake);
-          resolve();
-        }, boundedMs);
-        const wake = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        state.waiters.add(wake);
-      });
+      await this.waitForSignal(state.waiters, boundedMs);
     }
     return this.getStatus(threadId, sinceSeq, includeDiff);
   }
+  async waitForAttention(threadId, waitSeconds = 180, includeDiff = false) {
+    const state = this.states.get(threadId);
+    if (state?.status === "running") {
+      await this.waitForSignal(state.attentionWaiters, Math.max(1, Math.min(600, waitSeconds)) * 1e3);
+    }
+    const snapshot = this.getStatus(threadId, 0, includeDiff);
+    if (!state && ["running", "waiting_input", "waiting_approval"].includes(snapshot.status)) {
+      throw new Error(
+        `No live monitor subscription for thread ${threadId} (persisted status=${snapshot.status}). Resume via codex_task_continue or inspect the thread in Codex Desktop App.`
+      );
+    }
+    const reasons = {
+      waiting_input: "input_requested",
+      waiting_approval: "approval_requested",
+      completed: "turn_completed",
+      failed: "turn_failed",
+      interrupted: "turn_interrupted"
+    };
+    return { ...snapshot, wakeReason: reasons[snapshot.status] ?? "timeout" };
+  }
   async waitForCompletion(threadId, timeoutSeconds = 300) {
     const state = this.states.get(threadId);
-    if (!state) {
-      return this.getStatus(threadId, 0, true);
-    }
-    if (state.status === "running") {
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          state.completionWaiters.delete(wake);
-          resolve();
-        }, Math.max(1, timeoutSeconds) * 1e3);
-        const wake = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        state.completionWaiters.add(wake);
-      });
+    if (state?.status === "running") {
+      await this.waitForSignal(state.completionWaiters, Math.max(1, timeoutSeconds) * 1e3);
     }
     return this.getStatus(threadId, 0, true);
+  }
+  waitForSignal(waiters, timeoutMs) {
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        waiters.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, timeoutMs);
+      waiters.add(wake);
+    });
   }
 };
 
@@ -23711,11 +23998,13 @@ function createMcpServer(service) {
   );
   server.tool(
     "codex_task_start",
-    "Start a durable Codex Executor thread ([AGY][Exec]) bound to the same workspace Project in Codex App, enforcing anti-over-defense instructions and optional worktree isolation.",
+    "Start a workspace-bound Codex Executor thread or an explicitly requested Monitor Mode thread, with optional worktree isolation.",
     {
       workspacePath: external_exports.string().min(1),
       title: external_exports.string().min(1),
       taskPacket: external_exports.string().min(1),
+      workflowMode: external_exports.enum(["architect", "monitor"]).default("architect"),
+      collaborationMode: external_exports.enum(["plan", "default"]).optional(),
       lockedDecisions: external_exports.array(external_exports.string()).optional(),
       scopeIn: external_exports.array(external_exports.string()).optional(),
       scopeOut: external_exports.array(external_exports.string()).optional(),
@@ -23734,10 +24023,12 @@ function createMcpServer(service) {
   );
   server.tool(
     "codex_task_continue",
-    "Continue an existing Codex Executor thread with follow-up or review-fix instructions. Automatically checks if the human intervened in Codex App first.",
+    "Continue an Executor or Monitor thread, optionally switching from plan to default for implementation. Checks for human intervention in Codex App.",
     {
       threadId: external_exports.string().min(1),
       instruction: external_exports.string().min(1),
+      collaborationMode: external_exports.enum(["plan", "default"]).optional(),
+      model: external_exports.string().optional(),
       isFixRound: external_exports.boolean().optional(),
       mode: external_exports.enum(["async", "sync"]).default("async"),
       syncTimeoutSeconds: external_exports.number().int().min(5).max(900).optional(),
@@ -23755,6 +24046,28 @@ function createMcpServer(service) {
       includeDiff: external_exports.boolean().optional()
     },
     async (args) => jsonResult(await service.taskStatus(args))
+  );
+  server.tool(
+    "codex_task_wait",
+    "Wait quietly for a turn to end, a user input request, a queued approval or timeout. Ordinary progress does not wake this call.",
+    {
+      threadId: external_exports.string().min(1),
+      waitSeconds: external_exports.number().int().min(5).max(600).default(180),
+      includeDiff: external_exports.boolean().optional()
+    },
+    async (args) => jsonResult(await service.taskWait(args))
+  );
+  server.tool(
+    "codex_task_respond_input",
+    "Answer pending Codex questions by question ID or respond to an MCP elicitation with an action and optional content.",
+    {
+      threadId: external_exports.string().min(1),
+      requestId: external_exports.string().min(1),
+      answers: external_exports.record(external_exports.array(external_exports.string())).optional(),
+      elicitationAction: external_exports.enum(["accept", "decline", "cancel"]).optional(),
+      elicitationContent: external_exports.unknown().optional()
+    },
+    async (args) => jsonResult(service.taskRespondInput(args))
   );
   server.tool(
     "codex_task_steer",
@@ -23778,7 +24091,7 @@ function createMcpServer(service) {
   );
   server.tool(
     "codex_task_approve",
-    "Resolve a pending command or file-change approval request surfaced by codex_task_status.",
+    "Resolve a pending command, file change or permissions approval from codex_task_status or codex_task_wait.",
     {
       threadId: external_exports.string().min(1),
       requestId: external_exports.string().min(1),
@@ -23859,7 +24172,7 @@ async function main() {
 var isDirectExecution = (() => {
   if (!process.argv[1]) return false;
   try {
-    return pathToFileURL(fs5.realpathSync(process.argv[1])).href === import.meta.url;
+    return pathToFileURL(fs6.realpathSync(process.argv[1])).href === import.meta.url;
   } catch {
     return false;
   }

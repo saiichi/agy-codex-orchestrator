@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import path from "node:path";
+import type { RequestPermissionProfile } from "../codex/protocol.js";
 
 export type ApprovalRiskLevel = "safe_auto" | "needs_monitor" | "high_risk_escalate";
 
@@ -30,6 +32,51 @@ const SAFE_COMMAND_PREFIXES: RegExp[] = [
 function isPathInsideWorkspace(targetPath: string, workspacePath: string): boolean {
   const rel = path.relative(workspacePath, targetPath);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function classifyPermissionsApproval(
+  permissions: RequestPermissionProfile,
+  cwd: string | null | undefined,
+  workspacePath: string,
+): ApprovalClassification {
+  if (permissions.network) {
+    return { level: "high_risk_escalate", reason: "Network permission escalation requires user confirmation" };
+  }
+  const root = path.resolve(workspacePath);
+  const base = path.resolve(root, cwd ?? ".");
+  function insideWorkspace(target: string): boolean {
+    if (!isPathInsideWorkspace(target, root)) return false;
+    // A new file can still escape through an existing symlink in its parent path.
+    let ancestor = target;
+    while (ancestor !== root && !fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
+    return ancestor === root || isPathInsideWorkspace(fs.realpathSync(ancestor), fs.realpathSync(root));
+  }
+  if (!insideWorkspace(base)) {
+    return { level: "high_risk_escalate", reason: `Permission cwd (${base}) is outside the workspace` };
+  }
+
+  const fileSystem = permissions.fileSystem;
+  const paths: string[] = [];
+  for (const list of [fileSystem?.read, fileSystem?.write]) {
+    if (Array.isArray(list)) paths.push(...list);
+  }
+  if (Array.isArray(fileSystem?.entries)) {
+    for (const { path: target } of fileSystem.entries) {
+      if (target.type === "path") paths.push(target.path);
+      else if (target.type === "glob_pattern") paths.push(target.pattern);
+      else if (target.type === "special" && target.value.kind === "project_roots") {
+        paths.push(path.resolve(workspacePath, target.value.subpath ?? "."));
+      } else {
+        return { level: "high_risk_escalate", reason: "Permission target is not limited to the workspace" };
+      }
+    }
+  }
+  for (const target of paths) {
+    if (!insideWorkspace(path.resolve(base, target))) {
+      return { level: "high_risk_escalate", reason: `Permission path (${target}) is outside the workspace` };
+    }
+  }
+  return { level: "needs_monitor", reason: "Filesystem permissions requested inside workspace" };
 }
 
 export function classifyCommandApproval(

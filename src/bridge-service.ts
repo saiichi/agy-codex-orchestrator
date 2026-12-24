@@ -1,7 +1,15 @@
 import type { BridgeConfig } from "./config.js";
 import type { CodexClient } from "./codex/app-server-client.js";
 import { syncCodexDesktopProjectIndex } from "./codex/desktop-project-sync.js";
-import type { ApprovalDecision, AskForApproval, SandboxMode } from "./codex/protocol.js";
+import type {
+  ApprovalDecision,
+  AskForApproval,
+  CollaborationMode,
+  McpServerElicitationAction,
+  ModeKind,
+  SandboxMode,
+  ThreadStartResponse,
+} from "./codex/protocol.js";
 import {
   codexDeepLink,
   createIsolatedWorktree,
@@ -20,8 +28,10 @@ import {
 import type { ThreadMonitor } from "./workflow/monitor.js";
 import {
   buildExecutorPrompt,
+  buildMonitorPrompt,
   buildReviewerPrompt,
   EXECUTOR_DEVELOPER_INSTRUCTIONS,
+  MONITOR_DEVELOPER_INSTRUCTIONS,
   REVIEW_OUTPUT_SCHEMA,
   REVIEWER_DEVELOPER_INSTRUCTIONS,
 } from "./workflow/prompts.js";
@@ -70,10 +80,30 @@ export class BridgeService {
     });
   }
 
+  private collaborationMode(
+    input: { collaborationMode?: ModeKind; model?: string; effort?: string },
+    thread: ThreadStartResponse,
+    instructions: string,
+  ): CollaborationMode | undefined {
+    if (!input.collaborationMode) return;
+    const model = input.model ?? thread.model ?? this.config.defaultModel;
+    if (!model?.trim()) throw new Error("collaborationMode requires a model. Set model or AGY_CODEX_DEFAULT_MODEL.");
+    return {
+      mode: input.collaborationMode,
+      settings: {
+        model,
+        reasoning_effort: input.effort ?? thread.reasoningEffort ?? this.config.defaultEffort ?? null,
+        developer_instructions: input.collaborationMode === "plan" ? null : instructions,
+      },
+    };
+  }
+
   async taskStart(input: {
     workspacePath: string;
     title: string;
     taskPacket: string;
+    workflowMode?: "architect" | "monitor";
+    collaborationMode?: ModeKind;
     lockedDecisions?: string[];
     scopeIn?: string[];
     scopeOut?: string[];
@@ -92,10 +122,13 @@ export class BridgeService {
       openInApp: input.openInApp,
     });
 
+    const isMonitor = input.workflowMode === "monitor";
     const receiptHash = computeReceiptHash({
       workspacePath: ws.workspacePath,
       title: input.title,
       taskPacket: input.taskPacket,
+      ...(isMonitor && { workflowMode: input.workflowMode }),
+      ...(input.collaborationMode === "plan" && { collaborationMode: input.collaborationMode }),
       lockedDecisions: input.lockedDecisions ?? [],
       scopeIn: input.scopeIn ?? [],
       scopeOut: input.scopeOut ?? [],
@@ -103,7 +136,7 @@ export class BridgeService {
 
     if (!input.allowDuplicate) {
       const existing = this.registry.findByReceiptHash(ws.workspacePath, receiptHash);
-      if (existing && (existing.status === "running" || existing.status === "waiting_approval")) {
+      if (existing && ["running", "waiting_input", "waiting_approval"].includes(existing.status)) {
         return {
           deduplicated: true,
           threadId: existing.threadId,
@@ -121,7 +154,8 @@ export class BridgeService {
       ? createIsolatedWorktree(ws.workspacePath, input.title)
       : undefined;
     const effectiveCwd = worktreePath ?? ws.workspacePath;
-    const threadTitle = `[AGY][Exec] ${input.title}`;
+    const threadTitle = isMonitor ? `[AGY][Monitor] ${input.title}` : `[AGY][Exec] ${input.title}`;
+    const developerInstructions = isMonitor ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
 
     const threadRes = await this.client.threadStart({
       cwd: effectiveCwd,
@@ -129,7 +163,7 @@ export class BridgeService {
       model: input.model ?? this.config.defaultModel ?? null,
       sandbox: input.sandbox ?? "workspace-write",
       approvalPolicy: input.approvalPolicy ?? "on-request",
-      developerInstructions: EXECUTOR_DEVELOPER_INSTRUCTIONS,
+      developerInstructions,
       threadSource: "user",
       ephemeral: false,
     });
@@ -138,20 +172,15 @@ export class BridgeService {
 
     await this.client.threadSetName({ threadId, name: threadTitle });
 
-    const promptText = buildExecutorPrompt({
-      title: input.title,
-      taskPacket: input.taskPacket,
-      lockedDecisions: input.lockedDecisions,
-      scopeIn: input.scopeIn,
-      scopeOut: input.scopeOut,
-    });
+    const promptText = isMonitor ? buildMonitorPrompt(input) : buildExecutorPrompt(input);
+    const collaborationMode = this.collaborationMode(input, threadRes, developerInstructions);
 
     const now = new Date().toISOString();
     this.registry.upsertThread({
       threadId,
       workspacePath: ws.workspacePath,
       projectId: ws.codexProjectId,
-      role: "executor",
+      role: isMonitor ? "monitor" : "executor",
       title: threadTitle,
       agyConversationId: input.agyConversationId,
       worktreePath,
@@ -173,6 +202,7 @@ export class BridgeService {
     const turnRes = await this.client.turnStart({
       threadId,
       input: [{ type: "text", text: promptText }],
+      collaborationMode,
       effort: input.effort ?? this.config.defaultEffort ?? null,
     });
     const turnId = turnRes.turn.id;
@@ -182,6 +212,7 @@ export class BridgeService {
       threadId,
       turnId,
       workspacePath: effectiveCwd,
+      collaborationMode: input.collaborationMode ?? "default",
       scopeIn: input.scopeIn,
       scopeOut: input.scopeOut,
     });
@@ -204,6 +235,11 @@ export class BridgeService {
         summary: snapshot.lastMessage,
         modifiedFiles: snapshot.modifiedFiles,
         pendingApprovals: snapshot.pendingApprovals,
+        pendingUserInputs: snapshot.pendingUserInputs,
+        planText: snapshot.planText,
+        planSteps: snapshot.planSteps,
+        asyncQuestions: snapshot.asyncQuestions,
+        executedCommands: snapshot.executedCommands,
         watchdogAlerts: snapshot.watchdogAlerts,
       };
     }
@@ -223,6 +259,8 @@ export class BridgeService {
   async taskContinue(input: {
     threadId: string;
     instruction: string;
+    collaborationMode?: ModeKind;
+    model?: string;
     isFixRound?: boolean;
     mode?: "async" | "sync";
     syncTimeoutSeconds?: number;
@@ -270,14 +308,18 @@ export class BridgeService {
       // Non-fatal if server does not have paginated turns yet
     }
 
-    await this.client.threadResume({
+    const resumeRes = await this.client.threadResume({
       threadId: input.threadId,
       cwd: existing?.worktreePath ?? existing?.workspacePath ?? null,
+      model: input.model,
     });
 
+    const instructions = existing?.role === "monitor"
+      ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
     const turnRes = await this.client.turnStart({
       threadId: input.threadId,
       input: [{ type: "text", text: input.instruction }],
+      collaborationMode: this.collaborationMode(input, resumeRes, instructions),
       effort: input.effort ?? this.config.defaultEffort ?? null,
     });
     const turnId = turnRes.turn.id;
@@ -293,6 +335,7 @@ export class BridgeService {
       threadId: input.threadId,
       turnId,
       workspacePath: existing?.worktreePath ?? existing?.workspacePath ?? process.cwd(),
+      collaborationMode: input.collaborationMode ?? "default",
       scopeIn: existing?.scopeIn,
       scopeOut: existing?.scopeOut,
     });
@@ -313,6 +356,11 @@ export class BridgeService {
         summary: snapshot.lastMessage,
         modifiedFiles: snapshot.modifiedFiles,
         pendingApprovals: snapshot.pendingApprovals,
+        pendingUserInputs: snapshot.pendingUserInputs,
+        planText: snapshot.planText,
+        planSteps: snapshot.planSteps,
+        asyncQuestions: snapshot.asyncQuestions,
+        executedCommands: snapshot.executedCommands,
         watchdogAlerts: snapshot.watchdogAlerts,
       };
     }
@@ -343,6 +391,23 @@ export class BridgeService {
       ...snapshot,
       codexDeepLink: codexDeepLink(input.threadId),
     };
+  }
+
+  async taskWait(input: { threadId: string; waitSeconds?: number; includeDiff?: boolean }) {
+    const snapshot = await this.monitor.waitForAttention(input.threadId, input.waitSeconds, input.includeDiff);
+    return { ...snapshot, codexDeepLink: codexDeepLink(input.threadId) };
+  }
+
+  taskRespondInput(input: {
+    threadId: string;
+    requestId: string;
+    answers?: Record<string, string[]>;
+    elicitationAction?: McpServerElicitationAction;
+    elicitationContent?: unknown;
+  }) {
+    const { threadId, requestId } = input;
+    const resolved = this.monitor.resolveUserInput(threadId, requestId, input);
+    return { resolved, threadId, requestId };
   }
 
   async taskSteer(input: { threadId: string; expectedTurnId: string; message: string }) {

@@ -59,11 +59,18 @@ export async function ensureWorkspaceProject(
       .update(workspacePath)
       .digest("hex")
       .slice(0, 16)}`;
-    const createRes = await client.projectCreate({
+    const params = {
       name: baseName,
       roots: [{ path: workspacePath }],
       metadata: { managed_by: "agy-codex-orchestrator" },
       idempotencyKey,
+    };
+    const createRes = await client.projectCreate(params).catch((error: Error) => {
+      if (!/idempotency key refers to deleted project/i.test(error.message)) throw error;
+      return client.projectCreate({
+        ...params,
+        idempotencyKey: `${idempotencyKey}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`,
+      });
     });
     const projectObj = createRes.project ?? {
       id: createRes.id ?? "",

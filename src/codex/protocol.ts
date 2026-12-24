@@ -34,6 +34,35 @@ export interface JsonRpcResponse {
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type AskForApproval = "untrusted" | "on-request" | "never";
 export type ApprovalsReviewer = "user" | "auto_review" | "guardian_subagent";
+export type ModeKind = "plan" | "default";
+
+export interface CollaborationModeSettings {
+  model: string;
+  reasoning_effort: string | null;
+  developer_instructions: string | null;
+}
+
+export interface CollaborationMode {
+  mode: ModeKind;
+  settings: CollaborationModeSettings;
+}
+
+export interface AsyncUserInputQuestion {
+  title: string;
+  options: string[] | null;
+}
+
+export interface TurnPlanStep {
+  step: string;
+  status: string;
+}
+
+export interface TurnPlanUpdatedNotification {
+  threadId: string;
+  turnId: string;
+  explanation: string | null;
+  plan: TurnPlanStep[];
+}
 
 export interface InitializeParams {
   clientInfo: {
@@ -117,6 +146,7 @@ export interface CodexThreadItem {
   type: string;
   id: string;
   text?: string;
+  questions?: AsyncUserInputQuestion[] | null;
   phase?: string | null;
   command?: string;
   cwd?: string;
@@ -147,6 +177,8 @@ export interface ThreadStartParams {
 
 export interface ThreadStartResponse {
   thread: CodexThread;
+  model?: string;
+  reasoningEffort?: string | null;
 }
 
 export interface ThreadResumeParams {
@@ -161,6 +193,8 @@ export interface ThreadResumeParams {
 
 export interface ThreadResumeResponse {
   thread: CodexThread;
+  model?: string;
+  reasoningEffort?: string | null;
 }
 
 export interface ThreadReadParams {
@@ -236,6 +270,7 @@ export type UserInput =
 
 export interface TurnStartParams {
   threadId: string;
+  collaborationMode?: CollaborationMode | null;
   input: UserInput[];
   cwd?: string | null;
   model?: string | null;
@@ -302,3 +337,72 @@ export interface FileChangeApprovalParams {
 }
 
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
+
+export interface ToolRequestUserInputOption {
+  label: string;
+  description: string;
+}
+
+export interface ToolRequestUserInputQuestion {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret: boolean;
+  options: ToolRequestUserInputOption[] | null;
+}
+
+export interface ToolRequestUserInputParams {
+  threadId: string;
+  turnId: string;
+  itemId: string;
+  questions: ToolRequestUserInputQuestion[];
+  isBlocking: boolean;
+  autoResolutionMs?: number | null;
+}
+
+export interface ToolRequestUserInputResponse {
+  answers: Record<string, { answers: string[] }>;
+}
+
+export interface RequestPermissionProfile {
+  network?: Record<string, unknown> | null;
+  fileSystem?: Record<string, unknown> | null;
+}
+
+export interface PermissionsRequestApprovalParams {
+  threadId: string;
+  turnId: string;
+  itemId: string;
+  cwd?: string | null;
+  reason?: string | null;
+  permissions: RequestPermissionProfile;
+}
+
+export type PermissionGrantScope = "turn" | "session";
+
+export interface PermissionsRequestApprovalResponse {
+  permissions: RequestPermissionProfile;
+  scope: PermissionGrantScope;
+}
+
+export interface McpServerElicitationRequestParams {
+  threadId: string;
+  turnId: string | null;
+  serverName: string;
+  mode: string;
+  message?: string;
+  title?: string;
+  description?: string;
+  url?: string;
+  requestedSchema?: unknown;
+  _meta?: unknown;
+}
+
+export type McpServerElicitationAction = "accept" | "decline" | "cancel";
+
+export interface McpServerElicitationRequestResponse {
+  action: McpServerElicitationAction;
+  content: unknown | null;
+  _meta: unknown | null;
+}

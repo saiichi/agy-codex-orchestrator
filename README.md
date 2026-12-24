@@ -93,17 +93,27 @@ npm run uninstall:global
 
 ---
 
+## 手动监控模式（`/codex-monitor`）
+
+仅在用户输入 `/codex-monitor` 或明确要求进入监控模式时启用。普通请求沿用默认的 `architect` 工作流。
+
+例如，输入 `/codex-monitor 修复解析器的空输入问题，补回归测试并运行 npm test`。AGY 将原始需求交给 `[AGY][Monitor]` 线程，由 Codex 负责调研、规划、实现和验证。明确的修复任务直接使用 `default`。大型、开放式或要求先规划的任务使用 `plan`，计划通过后在同一线程切回 `default`。
+
+AGY 通过 `codex_task_wait` 静默等待，普通命令、文件变动和差异更新不会唤醒它。回合结束或出现待处理输入、审批时，AGY 自行处理常规工程选择，过滤过度防御的代码与计划、反复请示、跳过验证或过度模拟测试等行为。桥接层提供 `over_defense_signal`、`defensive_hesitation` 和 `unverified_completion` 告警。自主跟进最多 3 轮。仅高风险授权、密钥或认证、产品或破坏性决策、指定的计划评审和熔断等情况需要用户介入。详见[监控流程](./skills/codex-monitor/SKILL.md)和[判断示例](./skills/codex-monitor/references/escalation-and-anti-defense.md)。
+
 ## MCP 工具列表（`agy-codex-bridge`）
 
 | Tool | 说明 |
 | :--- | :--- |
 | `codex_workspace_ensure` | 规范化路径并幂等创建/匹配对应 Codex Project |
-| `codex_task_start` | 创建 `[AGY][Exec]` 线程并启动任务（支持 `async`/`sync`、幂等回执、可选 Git Worktree） |
-| `codex_task_continue` | 复用既有 Exec 线程发送追问/修复指令（自动检测人类在 Codex App 的中途介入） |
+| `codex_task_start` | 按 `workflowMode` 创建 Exec 或 Monitor 线程，可选 `collaborationMode`（`plan` 或 `default`），支持异步、同步、幂等回执和 Git Worktree |
+| `codex_task_continue` | 复用线程发送指令，可切换协作模式及模型，自动检测用户在 Codex App 的介入 |
+| `codex_task_wait` | 事件驱动等待，返回 `wakeReason`、计划、命令结果和待处理请求，默认 180 秒，可设 5–600 秒 |
+| `codex_task_respond_input` | 按问题 ID 回复输入请求，或提交 MCP 交互请求的操作和内容 |
 | `codex_task_status` | 异步长轮询监控（增量事件、修改文件、待审批项、Watchdog 告警） |
 | `codex_task_steer` | 向运行中 Turn 注入实时纠偏（`turn/steer`） |
 | `codex_task_interrupt` | 优雅中断偏航或卡死的 Turn（`turn/interrupt`） |
-| `codex_task_approve` | 回复执行期审批请求（高危命令强制先请示人类） |
+| `codex_task_approve` | 回复命令、文件变更和权限审批请求，高风险操作须先征得用户同意 |
 | `codex_review_start` | 启动独立只读 `[AGY][Review]` 线程并运行收敛与证据门槛校验 |
 | `codex_review_dismiss` | 架构师记录非 `P0` 问题的驳回理由（写入单调台账防复提） |
 | `codex_thread_list` | 查询当前 Workspace 关联的 Codex 线程及直达深链 |

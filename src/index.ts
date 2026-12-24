@@ -40,11 +40,13 @@ export function createMcpServer(service: BridgeService): McpServer {
 
   server.tool(
     "codex_task_start",
-    "Start a durable Codex Executor thread ([AGY][Exec]) bound to the same workspace Project in Codex App, enforcing anti-over-defense instructions and optional worktree isolation.",
+    "Start a workspace-bound Codex Executor thread or an explicitly requested Monitor Mode thread, with optional worktree isolation.",
     {
       workspacePath: z.string().min(1),
       title: z.string().min(1),
       taskPacket: z.string().min(1),
+      workflowMode: z.enum(["architect", "monitor"]).default("architect"),
+      collaborationMode: z.enum(["plan", "default"]).optional(),
       lockedDecisions: z.array(z.string()).optional(),
       scopeIn: z.array(z.string()).optional(),
       scopeOut: z.array(z.string()).optional(),
@@ -64,10 +66,12 @@ export function createMcpServer(service: BridgeService): McpServer {
 
   server.tool(
     "codex_task_continue",
-    "Continue an existing Codex Executor thread with follow-up or review-fix instructions. Automatically checks if the human intervened in Codex App first.",
+    "Continue an Executor or Monitor thread, optionally switching from plan to default for implementation. Checks for human intervention in Codex App.",
     {
       threadId: z.string().min(1),
       instruction: z.string().min(1),
+      collaborationMode: z.enum(["plan", "default"]).optional(),
+      model: z.string().optional(),
       isFixRound: z.boolean().optional(),
       mode: z.enum(["async", "sync"]).default("async"),
       syncTimeoutSeconds: z.number().int().min(5).max(900).optional(),
@@ -86,6 +90,30 @@ export function createMcpServer(service: BridgeService): McpServer {
       includeDiff: z.boolean().optional(),
     },
     async (args) => jsonResult(await service.taskStatus(args)),
+  );
+
+  server.tool(
+    "codex_task_wait",
+    "Wait quietly for a turn to end, a user input request, a queued approval or timeout. Ordinary progress does not wake this call.",
+    {
+      threadId: z.string().min(1),
+      waitSeconds: z.number().int().min(5).max(600).default(180),
+      includeDiff: z.boolean().optional(),
+    },
+    async (args) => jsonResult(await service.taskWait(args)),
+  );
+
+  server.tool(
+    "codex_task_respond_input",
+    "Answer pending Codex questions by question ID or respond to an MCP elicitation with an action and optional content.",
+    {
+      threadId: z.string().min(1),
+      requestId: z.string().min(1),
+      answers: z.record(z.array(z.string())).optional(),
+      elicitationAction: z.enum(["accept", "decline", "cancel"]).optional(),
+      elicitationContent: z.unknown().optional(),
+    },
+    async (args) => jsonResult(service.taskRespondInput(args)),
   );
 
   server.tool(
@@ -112,7 +140,7 @@ export function createMcpServer(service: BridgeService): McpServer {
 
   server.tool(
     "codex_task_approve",
-    "Resolve a pending command or file-change approval request surfaced by codex_task_status.",
+    "Resolve a pending command, file change or permissions approval from codex_task_status or codex_task_wait.",
     {
       threadId: z.string().min(1),
       requestId: z.string().min(1),

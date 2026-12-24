@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export type ThreadRole = "executor" | "reviewer";
+export type ThreadRole = "executor" | "reviewer" | "monitor";
 export type IssueStatus = "open" | "fixed" | "dismissed_by_architect";
 export type FindingSeverity = "P0" | "P1" | "P2" | "NIT";
 

@@ -34,3 +34,7 @@ When the `agy-codex-orchestrator` plugin is enabled, operate under a clear divis
 - Always include clickable `codex://threads/<threadId>` links when reporting active or completed Codex tasks so the user can inspect or take over in Codex Desktop App at any time.
 - If `codex_task_continue` reports `humanIntervened: true`, read `humanMessages` carefully and honor the user's direct Codex App instructions before proceeding.
 - Never auto-approve `high_risk_escalate` items surfaced in `pendingApprovals` (e.g. `rm -rf`, `git push`, `git reset --hard`, out-of-workspace writes); escalate them to the user first.
+
+## 5. Monitor Mode (/codex-monitor)
+
+Only when the user explicitly invokes `/codex-monitor` or asks to enter Monitor Mode, follow the `codex-monitor` skill in place of the architect workflow. Delegate all exploration, planning, implementation and testing to Codex. AGY waits quietly with `codex_task_wait`, repeats ordinary timeouts silently and acts only at turn end or on input or approval requests. Resolve routine engineering decisions with `codex_task_respond_input` or `codex_task_approve`. Filter defensive code, planning, questioning and testing. Surface only genuine human decisions and the verified handoff.
