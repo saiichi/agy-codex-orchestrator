@@ -5,22 +5,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexAppServerClient, type NotificationHandler } from "../src/codex/app-server-client.js";
 import type { ModeKind } from "../src/codex/protocol.js";
 import { loadConfig } from "../src/config.js";
-import { SessionRegistry } from "../src/storage/registry.js";
+import { SessionRegistry, type ThreadRole } from "../src/storage/registry.js";
 import { ThreadMonitor } from "../src/workflow/monitor.js";
 
 describe("Monitor Mode attention and per-turn watchdogs", () => {
   const threadId = "thread";
   let workspacePath: string;
   let monitor: ThreadMonitor;
+  let client: CodexAppServerClient;
+  let registry: SessionRegistry;
+  let config: ReturnType<typeof loadConfig>;
   let emit: NotificationHandler;
 
   beforeEach(() => {
     workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), "agy-monitor-"));
-    const config = loadConfig({ AGY_CODEX_DATA_DIR: workspacePath });
-    const client = new CodexAppServerClient(config);
+    config = loadConfig({ AGY_CODEX_DATA_DIR: workspacePath });
+    client = new CodexAppServerClient(config);
+    registry = new SessionRegistry(workspacePath);
     const notifications = vi.spyOn(client, "onNotification");
     vi.spyOn(client, "threadUnsubscribe").mockResolvedValue({ status: "unsubscribed" });
-    monitor = new ThreadMonitor(client, new SessionRegistry(workspacePath), config);
+    monitor = new ThreadMonitor(client, registry, config);
     emit = notifications.mock.calls[0]![0];
   });
 
@@ -43,18 +47,40 @@ describe("Monitor Mode attention and per-turn watchdogs", () => {
     return monitor.getStatus(threadId).watchdogAlerts.map((a) => a.code);
   }
 
+  function persistThread(role: ThreadRole, status: string) {
+    const now = new Date().toISOString();
+    registry.upsertThread({
+      threadId, workspacePath, projectId: "project", role, title: "Task", status,
+      lastKnownTurnCount: 0, fixRounds: 0, reviewRounds: 0, dismissedP1Count: 0,
+      diffHashes: [], lockedDecisions: [], scopeIn: [], scopeOut: [], issueLedger: {},
+      createdAt: now, updatedAt: now,
+    });
+  }
+
+  it.each([
+    ["monitor", true, true],
+    ["monitor", false, false],
+    ["executor", true, false],
+    ["reviewer", true, false],
+  ] as const)("handles %s completion with monitorHoldLock=%s", (role, holdLock, retained) => {
+    config.monitorHoldLock = holdLock;
+    persistThread(role, "running");
+    client.retainThread(threadId);
+    const retain = vi.spyOn(client, "retainThread");
+    const release = vi.spyOn(client, "releaseRetainedThread");
+    start();
+    finish();
+    expect(retain).not.toHaveBeenCalled();
+    expect(client.isThreadRetained(threadId)).toBe(retained);
+    expect(release.mock.calls).toEqual(retained ? [] : [[threadId]]);
+    expect(vi.mocked(client.threadUnsubscribe).mock.calls).toEqual(retained ? [] : [[{ threadId }]]);
+  });
+
   it.each(["running", "waiting_input", "waiting_approval", "completed", "failed", "interrupted"])(
     "distinguishes persisted %s from a live subscription after restart",
     async (status) => {
-      const now = new Date().toISOString();
-      new SessionRegistry(workspacePath).upsertThread({
-        threadId, workspacePath, projectId: "project", role: "monitor", title: "Task", status,
-        lastKnownTurnCount: 0, fixRounds: 0, reviewRounds: 0, dismissedP1Count: 0,
-        diffHashes: [], lockedDecisions: [], scopeIn: [], scopeOut: [], issueLedger: {},
-        createdAt: now, updatedAt: now,
-      });
+      persistThread("monitor", status);
       monitor.dispose();
-      const config = loadConfig({ AGY_CODEX_DATA_DIR: workspacePath });
       monitor = new ThreadMonitor(new CodexAppServerClient(config), new SessionRegistry(workspacePath), config);
       const waiting = monitor.waitForAttention(threadId);
       if (["completed", "failed", "interrupted"].includes(status)) {

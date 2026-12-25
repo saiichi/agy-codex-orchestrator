@@ -125,7 +125,14 @@ function taskSections(input: ExecutorPromptInput): string[] {
   if (context) {
     sections.push("", "## Prior Conversation Context", context);
   }
+  appendConstraints(sections, input);
+  return sections;
+}
 
+function appendConstraints(
+  sections: string[],
+  input: Pick<ExecutorPromptInput, "lockedDecisions" | "scopeIn" | "scopeOut">,
+): void {
   if (input.lockedDecisions && input.lockedDecisions.length > 0) {
     sections.push(
       "",
@@ -143,8 +150,23 @@ function taskSections(input: ExecutorPromptInput): string[] {
       sections.push(`- **Out-of-Scope (Do Not Touch)**: ${input.scopeOut.join(", ")}`);
     }
   }
+}
 
-  return sections;
+export function buildMonitorContinuePacket(input: {
+  title?: string;
+  taskPacket: string;
+  lockedDecisions?: string[];
+  scopeIn?: string[];
+  scopeOut?: string[];
+  collaborationMode?: ModeKind;
+}): string {
+  const sections = input.title ? [`## Follow-up: ${input.title}`, ""] : [];
+  sections.push(input.taskPacket.trim());
+  appendConstraints(sections, input);
+  sections.push("", input.collaborationMode === "plan"
+    ? "Plan only. Outline the changes and verification commands without editing files."
+    : "Implement the scoped request, run real verification and report exact results.");
+  return sections.join("\n");
 }
 
 export function buildMonitorPrompt(input: ExecutorPromptInput & { collaborationMode?: ModeKind }): string {

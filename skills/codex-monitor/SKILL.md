@@ -13,9 +13,11 @@ Use this workflow in place of the architect workflow for the explicit request. C
 
 When the user invokes `/codex-monitor` mid-conversation, use only facts already established in the current AGY chat. Never explore the repo, plan, edit or test in AGY before dispatch.
 
-1. When `agyConversationId` is available, first call `codex_thread_list({ workspacePath, agyConversationId })` to find a thread for the same task. Without the ID, use `codex_thread_list` to locate an explicitly requested thread.
-2. For the same task, wait on a live turn. For a finished turn, use `codex_task_continue` with the user's new `instruction`, any newly established AGY chat facts in `conversationContext`, the chosen `collaborationMode` and `mode: "async"`. Honor direct user instructions in `humanMessages`.
-3. For a new thread, call `codex_task_start` with the absolute `workspacePath`, a short `title`, `workflowMode: "monitor"`, `mode: "async"` and the chosen `collaborationMode`. Pass the user's request as `taskPacket`, preserving constraints and verification commands. Include `agyConversationId` when available for thread lookup and Stop Hook matching.
+Keep a **1-to-1 binding between the AGY conversation and a single Codex Monitor thread** in each workspace. Reuse it across every phase, including retrospective → adoption → implementation → code review. A change of phase, title or sub-task never justifies a second Monitor thread. Never set `forceNewThread: true` on your own or use `allowDuplicate: true` as a workaround.
+
+1. Always check `codex_thread_list({ workspacePath, agyConversationId })` before dispatch, including every follow-up. Select the most recently updated thread with `role: "monitor"`. Without the ID, use `codex_thread_list` to locate the known or explicitly requested thread.
+2. If the Monitor exists, wait on any live turn. Once it ends, use `codex_task_continue` for all follow-up work with the user's new `instruction`, any newly established AGY chat facts in `conversationContext`, the chosen `collaborationMode` and `mode: "async"`. Honor direct user instructions in `humanMessages`.
+3. Only if no Monitor exists or the user explicitly approves a new one, call `codex_task_start` with the absolute `workspacePath`, a short `title`, `workflowMode: "monitor"`, `mode: "async"` and the chosen `collaborationMode`. Pass the user's request as `taskPacket`, preserving constraints and verification commands. Include `agyConversationId` when available for thread lookup and Stop Hook matching.
    - Mid-conversation, include a `conversationContext` summary of the original goal, clarified requirements and constraints, rejected approaches, and user-provided errors, logs, repros and file paths. Put settled decisions in `lockedDecisions` and known path boundaries in `scopeIn` and `scopeOut`. Never forward a bare follow-up like "proceed" without prior context.
 
 Choose `"plan"` for plan-first requests and large or open-ended work. Choose `"default"` for clear execution, bug fixes and tests.
@@ -34,7 +36,15 @@ Follow the [escalation and anti-defense guide](./references/escalation-and-anti-
 
 ## Escalate and hand off
 
-Only involve the user for high-risk approvals, secrets (`hasSecretQuestion`), URL/authentication challenges, genuine product, business, destructive or breaking-change decisions, requested plan review, circuit breaks or unrecoverable failures.
+Only involve the user for writer lock conflicts, high-risk approvals, secrets (`hasSecretQuestion`), URL/authentication challenges, genuine product, business, destructive or breaking-change decisions, requested plan review, circuit breaks or unrecoverable failures.
+
+Monitor threads retain their writer lock for AGY by default. If the user explicitly asks to type in Codex Desktop App, call `codex_thread_release({ threadId })` for manual handoff. Viewing the thread requires no release.
+
+If `codex_task_continue` or automatic reuse reports `already has an active writer`, **stop**. Never silently start another thread. Show a short decision card with the thread link and these options.
+
+1. Close or unload the thread in Codex Desktop App, or restart the app, then retry the same thread (recommended to preserve the 1-to-1 binding).
+2. Continue directly in Codex Desktop App.
+3. Explicitly authorize a separate Monitor thread with `forceNewThread: true`.
 
 Give one decision card with the concrete blocker, 2–3 options and consequences, and [Open Codex](codex://threads/<threadId>). Have users complete authentication in the trusted UI. Never invent secrets. Route the decision directly to the pending approval, input or finished turn using the matching tool above, then resume waiting.
 

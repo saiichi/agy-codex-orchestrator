@@ -42,6 +42,9 @@ export interface CodexClient {
   respondToServerRequest(id: JsonRpcId, result: unknown): void;
   respondErrorToServerRequest(id: JsonRpcId, code: number, message: string): void;
   markTurnActive(delta: number): void;
+  retainThread(threadId: string): void;
+  isThreadRetained(threadId: string): boolean;
+  releaseRetainedThread(threadId: string): void;
   getServerInfo(): { codexBin: string; userAgent?: string; running: boolean };
   close(): Promise<void>;
 
@@ -78,6 +81,7 @@ export class CodexAppServerClient implements CodexClient {
   private readonly notificationHandlers = new Set<NotificationHandler>();
   private readonly serverRequestHandlers = new Set<ServerRequestHandler>();
   private activeTurns = 0;
+  private readonly retainedThreads = new Set<string>();
   private idleTimer: NodeJS.Timeout | null = null;
   private userAgent: string | undefined;
 
@@ -100,6 +104,20 @@ export class CodexAppServerClient implements CodexClient {
     this.scheduleIdleRecycle();
   }
 
+  retainThread(threadId: string): void {
+    this.retainedThreads.add(threadId);
+    this.scheduleIdleRecycle();
+  }
+
+  isThreadRetained(threadId: string): boolean {
+    return this.retainedThreads.has(threadId);
+  }
+
+  releaseRetainedThread(threadId: string): void {
+    this.retainedThreads.delete(threadId);
+    this.scheduleIdleRecycle();
+  }
+
   getServerInfo(): { codexBin: string; userAgent?: string; running: boolean } {
     return {
       codexBin: this.config.codexBin,
@@ -116,11 +134,14 @@ export class CodexAppServerClient implements CodexClient {
     if (this.activeTurns > 0 || !this.proc) {
       return;
     }
+    const ttlMs = this.retainedThreads.size > 0
+      ? Math.max(this.config.idleTtlMs, this.config.monitorIdleTtlMs)
+      : this.config.idleTtlMs;
     this.idleTimer = setTimeout(() => {
       if (this.activeTurns === 0 && this.pending.size === 0) {
         void this.close();
       }
-    }, this.config.idleTtlMs);
+    }, ttlMs);
     this.idleTimer.unref();
   }
 
@@ -156,6 +177,7 @@ export class CodexAppServerClient implements CodexClient {
     proc.once("exit", (code, signal) => {
       if (this.proc === proc) {
         this.proc = null;
+        this.retainedThreads.clear();
       }
       rl.close();
       const err = new Error(
@@ -278,6 +300,7 @@ export class CodexAppServerClient implements CodexClient {
   }
 
   async close(): Promise<void> {
+    this.retainedThreads.clear();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;

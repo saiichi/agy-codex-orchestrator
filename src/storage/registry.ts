@@ -147,6 +147,20 @@ export class SessionRegistry {
     );
   }
 
+  findLatestThreadByConversation(
+    workspacePath: string,
+    agyConversationId: string,
+    role?: ThreadRole,
+  ): ThreadRecord | undefined {
+    let latest: ThreadRecord | undefined;
+    for (const t of Object.values(this.state.threads)) {
+      if (t.workspacePath !== workspacePath || t.agyConversationId !== agyConversationId) continue;
+      if (role !== undefined && t.role !== role) continue;
+      if (!latest || t.updatedAt >= latest.updatedAt) latest = t;
+    }
+    return latest;
+  }
+
   listThreads(workspacePath?: string, limit = 50, agyConversationId?: string): ThreadRecord[] {
     const rows = Object.values(this.state.threads).filter(
       (t) => (!workspacePath || t.workspacePath === workspacePath) &&

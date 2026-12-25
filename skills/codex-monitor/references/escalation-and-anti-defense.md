@@ -2,6 +2,7 @@
 
 | Signal | Resolve autonomously | Escalate to the user |
 | --- | --- | --- |
+| Writer lock conflict | Stop on `already has an active writer`. Never silently spawn a second Monitor thread. | Always escalate. Recommend releasing the Desktop lock and retrying the same thread, continuing in Desktop, or explicitly authorizing `forceNewThread: true`. |
 | Approval | In-scope workspace edits and checks marked `needs_monitor` or `safe_auto`. Grant only the current turn. | Every `high_risk_escalate`, including network grants, outside paths and destructive operations. |
 | Input | Choose routine implementation details from existing constraints. Answer “yes” to routine in-scope confirmations. | Secrets, URL or auth challenges, irreversible choices, product policy, business trade-offs or breaking contracts. |
 | Plan | Keep necessary changes and concrete checks. Continue in `default` when execution was requested. | User requested plan review or a genuine decision changes scope. |

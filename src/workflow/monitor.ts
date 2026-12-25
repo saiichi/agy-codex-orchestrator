@@ -247,7 +247,6 @@ export class ThreadMonitor {
       completionWaiters: new Set(),
     };
     this.states.set(params.threadId, state);
-    this.registry.updateThread(params.threadId, (rec) => ({ ...rec, status: "running" }));
 
     this.client.markTurnActive(1);
     this.pushEvent(state, "turn/started", `Turn ${params.turnId} started`);
@@ -427,10 +426,10 @@ export class ThreadMonitor {
       this.pushEvent(state, "turn/completed", `Turn finished with status=${state.status}`);
       this.notifyAttention(state);
 
-      // Immediately release writer lock so user can take over cleanly in Codex Desktop App
-      void this.client.threadUnsubscribe({ threadId }).catch(() => {
-        // Best-effort release; thread may already be unsubscribed
-      });
+      const record = this.registry.getThread(threadId);
+      if (record?.role === "monitor" && this.config.monitorHoldLock && this.client.isThreadRetained(threadId)) return;
+      this.client.releaseRetainedThread(threadId);
+      void this.client.threadUnsubscribe({ threadId }).catch(() => {});
     }
   }
 
@@ -639,7 +638,7 @@ export class ThreadMonitor {
     // 1. Scope drift detection
     if (state.scopeOut.length > 0 || state.scopeIn.length > 0) {
       const drifted: string[] = [];
-      for (const file of state.modifiedFiles) {
+      for (const file of state.turnModifiedFiles) {
         const hitsOut =
           state.scopeOut.length > 0 && matchesScopePattern(file, state.scopeOut, state.workspacePath);
         const missesIn =

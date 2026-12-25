@@ -21984,6 +21984,15 @@ var SessionRegistry = class {
       (t) => t.workspacePath === workspacePath && t.receiptHash === receiptHash
     );
   }
+  findLatestThreadByConversation(workspacePath, agyConversationId, role) {
+    let latest;
+    for (const t of Object.values(this.state.threads)) {
+      if (t.workspacePath !== workspacePath || t.agyConversationId !== agyConversationId) continue;
+      if (role !== void 0 && t.role !== role) continue;
+      if (!latest || t.updatedAt >= latest.updatedAt) latest = t;
+    }
+    return latest;
+  }
   listThreads(workspacePath, limit = 50, agyConversationId) {
     const rows = Object.values(this.state.threads).filter(
       (t) => (!workspacePath || t.workspacePath === workspacePath) && (agyConversationId === void 0 || t.agyConversationId === agyConversationId)
@@ -22349,6 +22358,10 @@ function taskSections(input) {
   if (context) {
     sections.push("", "## Prior Conversation Context", context);
   }
+  appendConstraints(sections, input);
+  return sections;
+}
+function appendConstraints(sections, input) {
   if (input.lockedDecisions && input.lockedDecisions.length > 0) {
     sections.push(
       "",
@@ -22365,7 +22378,13 @@ function taskSections(input) {
       sections.push(`- **Out-of-Scope (Do Not Touch)**: ${input.scopeOut.join(", ")}`);
     }
   }
-  return sections;
+}
+function buildMonitorContinuePacket(input) {
+  const sections = input.title ? [`## Follow-up: ${input.title}`, ""] : [];
+  sections.push(input.taskPacket.trim());
+  appendConstraints(sections, input);
+  sections.push("", input.collaborationMode === "plan" ? "Plan only. Outline the changes and verification commands without editing files." : "Implement the scoped request, run real verification and report exact results.");
+  return sections.join("\n");
 }
 function buildMonitorPrompt(input) {
   const sections = taskSections(input);
@@ -22462,6 +22481,8 @@ function buildReviewerPrompt(input) {
 
 // src/bridge-service.ts
 var BridgeService = class {
+  pendingStarts = /* @__PURE__ */ new Map();
+  threadReleaseGen = /* @__PURE__ */ new Map();
   config;
   client;
   registry;
@@ -22503,6 +22524,21 @@ var BridgeService = class {
       }
     };
   }
+  async serializeStart(key, start) {
+    const previous = this.pendingStarts.get(key);
+    let release;
+    const current = new Promise((resolve) => {
+      release = resolve;
+    });
+    this.pendingStarts.set(key, current);
+    await previous;
+    try {
+      return await start();
+    } finally {
+      release();
+      if (this.pendingStarts.get(key) === current) this.pendingStarts.delete(key);
+    }
+  }
   async taskStart(input) {
     const ws = await ensureWorkspaceProject(this.client, this.registry, input.workspacePath, {
       openInApp: input.openInApp
@@ -22520,20 +22556,63 @@ var BridgeService = class {
       scopeIn: input.scopeIn ?? [],
       scopeOut: input.scopeOut ?? []
     });
-    if (!input.allowDuplicate) {
-      const existing = this.registry.findByReceiptHash(ws.workspacePath, receiptHash);
-      if (existing && ["running", "waiting_input", "waiting_approval"].includes(existing.status)) {
-        return {
-          deduplicated: true,
-          threadId: existing.threadId,
-          turnId: existing.lastTurnId,
-          projectId: existing.projectId,
-          status: existing.status,
-          receiptHash,
-          codexDeepLink: codexDeepLink(existing.threadId),
-          worktreePath: existing.worktreePath
-        };
-      }
+    let key;
+    if (isMonitor && input.agyConversationId) {
+      key = `monitor:${ws.workspacePath}::${input.agyConversationId}`;
+    } else if (!input.allowDuplicate) {
+      key = `receipt:${ws.workspacePath}::${receiptHash}`;
+    }
+    const start = () => this.startOrReuse(input, ws, receiptHash);
+    const result = key ? await this.serializeStart(key, start) : await start();
+    if (result.deduplicated || input.mode !== "sync") return result;
+    return { ...result, ...await this.completionDetails(result.threadId, input.syncTimeoutSeconds) };
+  }
+  async startOrReuse(input, ws, receiptHash) {
+    const isMonitor = input.workflowMode === "monitor";
+    const existingMonitor = isMonitor && input.agyConversationId && !input.forceNewThread ? this.registry.findLatestThreadByConversation(ws.workspacePath, input.agyConversationId, "monitor") : void 0;
+    const useReceipt = !input.allowDuplicate && !(isMonitor && (input.agyConversationId || input.forceNewThread));
+    const existing = useReceipt ? this.registry.findByReceiptHash(ws.workspacePath, receiptHash) : existingMonitor;
+    if (existingMonitor && input.useWorktree && !existingMonitor.worktreePath) {
+      throw new Error(
+        `Monitor thread ${existingMonitor.threadId} is not worktree-isolated. Ask the user to confirm creating a new isolated thread with forceNewThread: true.`
+      );
+    }
+    if (existing && ["running", "waiting_input", "waiting_approval"].includes(existing.status)) {
+      return {
+        deduplicated: true,
+        ...existingMonitor && { reused: true, continuedExisting: false },
+        threadId: existing.threadId,
+        turnId: existing.lastTurnId,
+        projectId: existing.projectId,
+        status: existing.status,
+        receiptHash,
+        codexDeepLink: codexDeepLink(existing.threadId),
+        worktreePath: existing.worktreePath
+      };
+    }
+    if (existingMonitor) {
+      const contRes = await this.taskContinue({
+        threadId: existingMonitor.threadId,
+        instruction: buildMonitorContinuePacket(input),
+        conversationContext: input.conversationContext,
+        collaborationMode: input.collaborationMode,
+        model: input.model,
+        effort: input.effort,
+        sandbox: input.sandbox,
+        approvalPolicy: input.approvalPolicy,
+        lockedDecisions: input.lockedDecisions,
+        scopeIn: input.scopeIn,
+        scopeOut: input.scopeOut
+      });
+      return {
+        ...contRes,
+        deduplicated: false,
+        reused: true,
+        continuedExisting: true,
+        projectId: existingMonitor.projectId,
+        receiptHash,
+        worktreePath: existingMonitor.worktreePath
+      };
     }
     const worktreePath = input.useWorktree ? createIsolatedWorktree(ws.workspacePath, input.title) : void 0;
     const effectiveCwd = worktreePath ?? ws.workspacePath;
@@ -22550,11 +22629,23 @@ var BridgeService = class {
       ephemeral: false
     });
     const threadId = threadRes.thread.id;
-    this.syncDesktopThread(ws, threadId);
-    await this.client.threadSetName({ threadId, name: threadTitle });
-    const promptInput = { ...input, conversationContext: trimmedContext || void 0 };
-    const promptText = isMonitor ? buildMonitorPrompt(promptInput) : buildExecutorPrompt(promptInput);
-    const collaborationMode = this.collaborationMode(input, threadRes, developerInstructions);
+    let turnId;
+    try {
+      this.syncDesktopThread(ws, threadId);
+      await this.client.threadSetName({ threadId, name: threadTitle });
+      const promptText = isMonitor ? buildMonitorPrompt(input) : buildExecutorPrompt(input);
+      const turnRes = await this.client.turnStart({
+        threadId,
+        input: [{ type: "text", text: promptText }],
+        collaborationMode: this.collaborationMode(input, threadRes, developerInstructions),
+        effort: input.effort ?? this.config.defaultEffort ?? null
+      });
+      turnId = turnRes.turn.id;
+    } catch (error2) {
+      await this.threadRelease({ threadId });
+      throw error2;
+    }
+    if (isMonitor && this.config.monitorHoldLock) this.client.retainThread(threadId);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     this.registry.upsertThread({
       threadId,
@@ -22566,6 +22657,7 @@ var BridgeService = class {
       worktreePath,
       receiptHash,
       status: "running",
+      lastTurnId: turnId,
       lastKnownTurnCount: 0,
       fixRounds: 0,
       reviewRounds: 0,
@@ -22578,14 +22670,6 @@ var BridgeService = class {
       createdAt: now,
       updatedAt: now
     });
-    const turnRes = await this.client.turnStart({
-      threadId,
-      input: [{ type: "text", text: promptText }],
-      collaborationMode,
-      effort: input.effort ?? this.config.defaultEffort ?? null
-    });
-    const turnId = turnRes.turn.id;
-    this.registry.updateThread(threadId, (rec) => ({ ...rec, lastTurnId: turnId }));
     this.monitor.registerActiveTurn({
       threadId,
       turnId,
@@ -22594,32 +22678,6 @@ var BridgeService = class {
       scopeIn: input.scopeIn,
       scopeOut: input.scopeOut
     });
-    const mode = input.mode ?? "async";
-    if (mode === "sync") {
-      const snapshot = await this.monitor.waitForCompletion(
-        threadId,
-        input.syncTimeoutSeconds ?? 300
-      );
-      return {
-        deduplicated: false,
-        threadId,
-        turnId,
-        projectId: ws.codexProjectId,
-        status: snapshot.status,
-        receiptHash,
-        codexDeepLink: codexDeepLink(threadId),
-        worktreePath,
-        summary: snapshot.lastMessage,
-        modifiedFiles: snapshot.modifiedFiles,
-        pendingApprovals: snapshot.pendingApprovals,
-        pendingUserInputs: snapshot.pendingUserInputs,
-        planText: snapshot.planText,
-        planSteps: snapshot.planSteps,
-        asyncQuestions: snapshot.asyncQuestions,
-        executedCommands: snapshot.executedCommands,
-        watchdogAlerts: snapshot.watchdogAlerts
-      };
-    }
     return {
       deduplicated: false,
       threadId,
@@ -22632,8 +22690,10 @@ var BridgeService = class {
     };
   }
   async taskContinue(input) {
+    const releaseGenAtStart = this.threadReleaseGen.get(input.threadId) ?? 0;
     const existing = this.registry.getThread(input.threadId);
     let humanIntervened = false;
+    let observedTurnCount;
     const humanMessages = [];
     try {
       const turnsRes = await this.client.threadTurnsList({
@@ -22659,28 +22719,41 @@ var BridgeService = class {
             }
           }
         }
-        this.registry.updateThread(input.threadId, (rec) => ({
-          ...rec,
-          lastKnownTurnCount: turns.length
-        }));
+        observedTurnCount = turns.length;
       }
     } catch {
     }
     const resumeRes = await this.client.threadResume({
       threadId: input.threadId,
       cwd: existing?.worktreePath ?? existing?.workspacePath ?? null,
-      model: input.model
+      model: input.model,
+      sandbox: input.sandbox,
+      approvalPolicy: input.approvalPolicy
+    }).catch((err) => {
+      if (!(err instanceof Error) || !/already has an active writer/i.test(err.message)) throw err;
+      throw new Error(
+        `Thread ${input.threadId} (${codexDeepLink(input.threadId)}) already has an active writer held by another Codex process (typically Codex Desktop App). Do NOT silently start a second Monitor thread. Ask the user to close/unload the thread in Codex Desktop App (or restart Codex Desktop App to release its writer lock) and retry, continue directly in Codex Desktop App, or explicitly authorize creating a new thread with forceNewThread: true.`,
+        { cause: err }
+      );
     });
     const instructions = existing?.role === "monitor" ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
     const turnRes = await this.client.turnStart({
       threadId: input.threadId,
       input: [{ type: "text", text: buildContinueInstruction(input.instruction, input.conversationContext) }],
       collaborationMode: this.collaborationMode(input, resumeRes, instructions),
+      approvalPolicy: input.approvalPolicy,
       effort: input.effort ?? this.config.defaultEffort ?? null
     });
     const turnId = turnRes.turn.id;
-    this.registry.updateThread(input.threadId, (rec) => ({
+    if (existing?.role === "monitor" && this.config.monitorHoldLock && (this.threadReleaseGen.get(input.threadId) ?? 0) === releaseGenAtStart) {
+      this.client.retainThread(input.threadId);
+    }
+    const updated = this.registry.updateThread(input.threadId, (rec) => ({
       ...rec,
+      lockedDecisions: input.lockedDecisions?.length ? input.lockedDecisions : rec.lockedDecisions,
+      scopeIn: input.scopeIn?.length ? input.scopeIn : rec.scopeIn,
+      scopeOut: input.scopeOut?.length ? input.scopeOut : rec.scopeOut,
+      lastKnownTurnCount: observedTurnCount ?? rec.lastKnownTurnCount,
       status: "running",
       lastTurnId: turnId,
       fixRounds: input.isFixRound ? rec.fixRounds + 1 : rec.fixRounds
@@ -22690,40 +22763,33 @@ var BridgeService = class {
       turnId,
       workspacePath: existing?.worktreePath ?? existing?.workspacePath ?? process.cwd(),
       collaborationMode: input.collaborationMode ?? "default",
-      scopeIn: existing?.scopeIn,
-      scopeOut: existing?.scopeOut
+      scopeIn: updated?.scopeIn,
+      scopeOut: updated?.scopeOut
     });
-    const mode = input.mode ?? "async";
-    if (mode === "sync") {
-      const snapshot = await this.monitor.waitForCompletion(
-        input.threadId,
-        input.syncTimeoutSeconds ?? 300
-      );
-      return {
-        threadId: input.threadId,
-        turnId,
-        status: snapshot.status,
-        humanIntervened,
-        humanMessages,
-        codexDeepLink: codexDeepLink(input.threadId),
-        summary: snapshot.lastMessage,
-        modifiedFiles: snapshot.modifiedFiles,
-        pendingApprovals: snapshot.pendingApprovals,
-        pendingUserInputs: snapshot.pendingUserInputs,
-        planText: snapshot.planText,
-        planSteps: snapshot.planSteps,
-        asyncQuestions: snapshot.asyncQuestions,
-        executedCommands: snapshot.executedCommands,
-        watchdogAlerts: snapshot.watchdogAlerts
-      };
-    }
-    return {
+    const result = {
       threadId: input.threadId,
       turnId,
       status: "running",
       humanIntervened,
       humanMessages,
       codexDeepLink: codexDeepLink(input.threadId)
+    };
+    if (input.mode !== "sync") return result;
+    return { ...result, ...await this.completionDetails(input.threadId, input.syncTimeoutSeconds) };
+  }
+  async completionDetails(threadId, timeoutSeconds = 300) {
+    const snapshot = await this.monitor.waitForCompletion(threadId, timeoutSeconds);
+    return {
+      status: snapshot.status,
+      summary: snapshot.lastMessage,
+      modifiedFiles: snapshot.modifiedFiles,
+      pendingApprovals: snapshot.pendingApprovals,
+      pendingUserInputs: snapshot.pendingUserInputs,
+      planText: snapshot.planText,
+      planSteps: snapshot.planSteps,
+      asyncQuestions: snapshot.asyncQuestions,
+      executedCommands: snapshot.executedCommands,
+      watchdogAlerts: snapshot.watchdogAlerts
     };
   }
   async taskStatus(input) {
@@ -22991,6 +23057,8 @@ var BridgeService = class {
     };
   }
   async threadRelease(input) {
+    this.threadReleaseGen.set(input.threadId, (this.threadReleaseGen.get(input.threadId) ?? 0) + 1);
+    this.client.releaseRetainedThread(input.threadId);
     let status = "unsubscribed";
     try {
       const res = await this.client.threadUnsubscribe({ threadId: input.threadId });
@@ -23022,6 +23090,7 @@ var CodexAppServerClient = class {
   notificationHandlers = /* @__PURE__ */ new Set();
   serverRequestHandlers = /* @__PURE__ */ new Set();
   activeTurns = 0;
+  retainedThreads = /* @__PURE__ */ new Set();
   idleTimer = null;
   userAgent;
   constructor(config2) {
@@ -23039,6 +23108,17 @@ var CodexAppServerClient = class {
     this.activeTurns = Math.max(0, this.activeTurns + delta);
     this.scheduleIdleRecycle();
   }
+  retainThread(threadId) {
+    this.retainedThreads.add(threadId);
+    this.scheduleIdleRecycle();
+  }
+  isThreadRetained(threadId) {
+    return this.retainedThreads.has(threadId);
+  }
+  releaseRetainedThread(threadId) {
+    this.retainedThreads.delete(threadId);
+    this.scheduleIdleRecycle();
+  }
   getServerInfo() {
     return {
       codexBin: this.config.codexBin,
@@ -23054,11 +23134,12 @@ var CodexAppServerClient = class {
     if (this.activeTurns > 0 || !this.proc) {
       return;
     }
+    const ttlMs = this.retainedThreads.size > 0 ? Math.max(this.config.idleTtlMs, this.config.monitorIdleTtlMs) : this.config.idleTtlMs;
     this.idleTimer = setTimeout(() => {
       if (this.activeTurns === 0 && this.pending.size === 0) {
         void this.close();
       }
-    }, this.config.idleTtlMs);
+    }, ttlMs);
     this.idleTimer.unref();
   }
   async ensureStarted() {
@@ -23088,6 +23169,7 @@ var CodexAppServerClient = class {
     proc.once("exit", (code, signal) => {
       if (this.proc === proc) {
         this.proc = null;
+        this.retainedThreads.clear();
       }
       rl.close();
       const err = new Error(
@@ -23192,6 +23274,7 @@ var CodexAppServerClient = class {
     this.sendRaw({ jsonrpc: "2.0", id, error: { code, message } });
   }
   async close() {
+    this.retainedThreads.clear();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -23303,6 +23386,8 @@ function loadConfig(env = process.env) {
     clientVersion: "0.1.0",
     dataDir,
     idleTtlMs: parseIntEnv(env.AGY_CODEX_IDLE_TTL_MS, 3e5, 1e4, 36e5),
+    monitorHoldLock: env.AGY_CODEX_MONITOR_HOLD_LOCK !== "false",
+    monitorIdleTtlMs: parseIntEnv(env.AGY_CODEX_MONITOR_IDLE_TTL_MS, 144e5, 6e4, 864e5),
     rpcTimeoutMs: parseIntEnv(env.AGY_CODEX_RPC_TIMEOUT_MS, 6e4, 5e3, 3e5),
     maxFixRounds,
     hardMaxFixRounds,
@@ -23504,7 +23589,6 @@ var ThreadMonitor = class {
       completionWaiters: /* @__PURE__ */ new Set()
     };
     this.states.set(params.threadId, state);
-    this.registry.updateThread(params.threadId, (rec) => ({ ...rec, status: "running" }));
     this.client.markTurnActive(1);
     this.pushEvent(state, "turn/started", `Turn ${params.turnId} started`);
   }
@@ -23660,6 +23744,9 @@ var ThreadMonitor = class {
       }));
       this.pushEvent(state, "turn/completed", `Turn finished with status=${state.status}`);
       this.notifyAttention(state);
+      const record2 = this.registry.getThread(threadId);
+      if (record2?.role === "monitor" && this.config.monitorHoldLock && this.client.isThreadRetained(threadId)) return;
+      this.client.releaseRetainedThread(threadId);
       void this.client.threadUnsubscribe({ threadId }).catch(() => {
       });
     }
@@ -23844,7 +23931,7 @@ var ThreadMonitor = class {
     const alerts = [];
     if (state.scopeOut.length > 0 || state.scopeIn.length > 0) {
       const drifted = [];
-      for (const file of state.modifiedFiles) {
+      for (const file of state.turnModifiedFiles) {
         const hitsOut = state.scopeOut.length > 0 && matchesScopePattern(file, state.scopeOut, state.workspacePath);
         const missesIn = state.scopeIn.length > 0 && !matchesScopePattern(file, state.scopeIn, state.workspacePath);
         if (hitsOut || missesIn) {
@@ -24039,6 +24126,9 @@ function createMcpServer(service) {
       useWorktree: external_exports.boolean().optional(),
       agyConversationId: external_exports.string().optional(),
       allowDuplicate: external_exports.boolean().optional(),
+      forceNewThread: external_exports.boolean().optional().describe(
+        "Break the default 1-to-1 AGY conversation to Monitor thread binding. Set true only with explicit user authorization."
+      ),
       openInApp: external_exports.boolean().optional()
     },
     async (args) => jsonResult(await service.taskStart(args))

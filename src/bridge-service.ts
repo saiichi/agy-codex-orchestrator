@@ -30,6 +30,7 @@ import type { ThreadMonitor } from "./workflow/monitor.js";
 import {
   buildContinueInstruction,
   buildExecutorPrompt,
+  buildMonitorContinuePacket,
   buildMonitorPrompt,
   buildReviewerPrompt,
   EXECUTOR_DEVELOPER_INSTRUCTIONS,
@@ -45,7 +46,32 @@ export interface BridgeDeps {
   monitor: ThreadMonitor;
 }
 
+interface TaskStartInput {
+  workspacePath: string;
+  title: string;
+  taskPacket: string;
+  conversationContext?: string;
+  workflowMode?: "architect" | "monitor";
+  collaborationMode?: ModeKind;
+  lockedDecisions?: string[];
+  scopeIn?: string[];
+  scopeOut?: string[];
+  mode?: "async" | "sync";
+  syncTimeoutSeconds?: number;
+  model?: string;
+  effort?: string;
+  sandbox?: SandboxMode;
+  approvalPolicy?: AskForApproval;
+  useWorktree?: boolean;
+  agyConversationId?: string;
+  allowDuplicate?: boolean;
+  forceNewThread?: boolean;
+  openInApp?: boolean;
+}
+
 export class BridgeService {
+  private readonly pendingStarts = new Map<string, Promise<void>>();
+  private readonly threadReleaseGen = new Map<string, number>();
   private readonly config: BridgeConfig;
   private readonly client: CodexClient;
   private readonly registry: SessionRegistry;
@@ -100,27 +126,21 @@ export class BridgeService {
     };
   }
 
-  async taskStart(input: {
-    workspacePath: string;
-    title: string;
-    taskPacket: string;
-    conversationContext?: string;
-    workflowMode?: "architect" | "monitor";
-    collaborationMode?: ModeKind;
-    lockedDecisions?: string[];
-    scopeIn?: string[];
-    scopeOut?: string[];
-    mode?: "async" | "sync";
-    syncTimeoutSeconds?: number;
-    model?: string;
-    effort?: string;
-    sandbox?: SandboxMode;
-    approvalPolicy?: AskForApproval;
-    useWorktree?: boolean;
-    agyConversationId?: string;
-    allowDuplicate?: boolean;
-    openInApp?: boolean;
-  }) {
+  private async serializeStart<T>(key: string, start: () => Promise<T>): Promise<T> {
+    const previous = this.pendingStarts.get(key);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    this.pendingStarts.set(key, current);
+    await previous;
+    try {
+      return await start();
+    } finally {
+      release();
+      if (this.pendingStarts.get(key) === current) this.pendingStarts.delete(key);
+    }
+  }
+
+  async taskStart(input: TaskStartInput) {
     const ws = await ensureWorkspaceProject(this.client, this.registry, input.workspacePath, {
       openInApp: input.openInApp,
     });
@@ -139,20 +159,68 @@ export class BridgeService {
       scopeOut: input.scopeOut ?? [],
     });
 
-    if (!input.allowDuplicate) {
-      const existing = this.registry.findByReceiptHash(ws.workspacePath, receiptHash);
-      if (existing && ["running", "waiting_input", "waiting_approval"].includes(existing.status)) {
-        return {
-          deduplicated: true,
-          threadId: existing.threadId,
-          turnId: existing.lastTurnId,
-          projectId: existing.projectId,
-          status: existing.status,
-          receiptHash,
-          codexDeepLink: codexDeepLink(existing.threadId),
-          worktreePath: existing.worktreePath,
-        };
-      }
+    let key: string | undefined;
+    if (isMonitor && input.agyConversationId) {
+      key = `monitor:${ws.workspacePath}::${input.agyConversationId}`;
+    } else if (!input.allowDuplicate) {
+      key = `receipt:${ws.workspacePath}::${receiptHash}`;
+    }
+    const start = () => this.startOrReuse(input, ws, receiptHash);
+    const result = key ? await this.serializeStart(key, start) : await start();
+    if (result.deduplicated || input.mode !== "sync") return result;
+    return { ...result, ...await this.completionDetails(result.threadId, input.syncTimeoutSeconds) };
+  }
+
+  private async startOrReuse(input: TaskStartInput, ws: EnsureWorkspaceResult, receiptHash: string) {
+    const isMonitor = input.workflowMode === "monitor";
+    const existingMonitor = isMonitor && input.agyConversationId && !input.forceNewThread
+      ? this.registry.findLatestThreadByConversation(ws.workspacePath, input.agyConversationId, "monitor")
+      : undefined;
+    // Identical receipts can belong to different AGY conversations.
+    const useReceipt = !input.allowDuplicate && !(isMonitor && (input.agyConversationId || input.forceNewThread));
+    const existing = useReceipt ? this.registry.findByReceiptHash(ws.workspacePath, receiptHash) : existingMonitor;
+    if (existingMonitor && input.useWorktree && !existingMonitor.worktreePath) {
+      throw new Error(
+        `Monitor thread ${existingMonitor.threadId} is not worktree-isolated. ` +
+        "Ask the user to confirm creating a new isolated thread with forceNewThread: true.",
+      );
+    }
+    if (existing && ["running", "waiting_input", "waiting_approval"].includes(existing.status)) {
+      return {
+        deduplicated: true,
+        ...(existingMonitor && { reused: true, continuedExisting: false }),
+        threadId: existing.threadId,
+        turnId: existing.lastTurnId,
+        projectId: existing.projectId,
+        status: existing.status,
+        receiptHash,
+        codexDeepLink: codexDeepLink(existing.threadId),
+        worktreePath: existing.worktreePath,
+      };
+    }
+    if (existingMonitor) {
+      const contRes = await this.taskContinue({
+        threadId: existingMonitor.threadId,
+        instruction: buildMonitorContinuePacket(input),
+        conversationContext: input.conversationContext,
+        collaborationMode: input.collaborationMode,
+        model: input.model,
+        effort: input.effort,
+        sandbox: input.sandbox,
+        approvalPolicy: input.approvalPolicy,
+        lockedDecisions: input.lockedDecisions,
+        scopeIn: input.scopeIn,
+        scopeOut: input.scopeOut,
+      });
+      return {
+        ...contRes,
+        deduplicated: false,
+        reused: true,
+        continuedExisting: true,
+        projectId: existingMonitor.projectId,
+        receiptHash,
+        worktreePath: existingMonitor.worktreePath,
+      };
     }
 
     const worktreePath = input.useWorktree
@@ -173,14 +241,25 @@ export class BridgeService {
       ephemeral: false,
     });
     const threadId = threadRes.thread.id;
-    this.syncDesktopThread(ws, threadId);
+    let turnId: string;
+    try {
+      this.syncDesktopThread(ws, threadId);
+      await this.client.threadSetName({ threadId, name: threadTitle });
 
-    await this.client.threadSetName({ threadId, name: threadTitle });
+      const promptText = isMonitor ? buildMonitorPrompt(input) : buildExecutorPrompt(input);
+      const turnRes = await this.client.turnStart({
+        threadId,
+        input: [{ type: "text", text: promptText }],
+        collaborationMode: this.collaborationMode(input, threadRes, developerInstructions),
+        effort: input.effort ?? this.config.defaultEffort ?? null,
+      });
+      turnId = turnRes.turn.id;
+    } catch (error) {
+      await this.threadRelease({ threadId });
+      throw error;
+    }
 
-    const promptInput = { ...input, conversationContext: trimmedContext || undefined };
-    const promptText = isMonitor ? buildMonitorPrompt(promptInput) : buildExecutorPrompt(promptInput);
-    const collaborationMode = this.collaborationMode(input, threadRes, developerInstructions);
-
+    if (isMonitor && this.config.monitorHoldLock) this.client.retainThread(threadId);
     const now = new Date().toISOString();
     this.registry.upsertThread({
       threadId,
@@ -192,6 +271,7 @@ export class BridgeService {
       worktreePath,
       receiptHash,
       status: "running",
+      lastTurnId: turnId,
       lastKnownTurnCount: 0,
       fixRounds: 0,
       reviewRounds: 0,
@@ -205,15 +285,6 @@ export class BridgeService {
       updatedAt: now,
     });
 
-    const turnRes = await this.client.turnStart({
-      threadId,
-      input: [{ type: "text", text: promptText }],
-      collaborationMode,
-      effort: input.effort ?? this.config.defaultEffort ?? null,
-    });
-    const turnId = turnRes.turn.id;
-
-    this.registry.updateThread(threadId, (rec) => ({ ...rec, lastTurnId: turnId }));
     this.monitor.registerActiveTurn({
       threadId,
       turnId,
@@ -222,33 +293,6 @@ export class BridgeService {
       scopeIn: input.scopeIn,
       scopeOut: input.scopeOut,
     });
-
-    const mode = input.mode ?? "async";
-    if (mode === "sync") {
-      const snapshot = await this.monitor.waitForCompletion(
-        threadId,
-        input.syncTimeoutSeconds ?? 300,
-      );
-      return {
-        deduplicated: false,
-        threadId,
-        turnId,
-        projectId: ws.codexProjectId,
-        status: snapshot.status,
-        receiptHash,
-        codexDeepLink: codexDeepLink(threadId),
-        worktreePath,
-        summary: snapshot.lastMessage,
-        modifiedFiles: snapshot.modifiedFiles,
-        pendingApprovals: snapshot.pendingApprovals,
-        pendingUserInputs: snapshot.pendingUserInputs,
-        planText: snapshot.planText,
-        planSteps: snapshot.planSteps,
-        asyncQuestions: snapshot.asyncQuestions,
-        executedCommands: snapshot.executedCommands,
-        watchdogAlerts: snapshot.watchdogAlerts,
-      };
-    }
 
     return {
       deduplicated: false,
@@ -268,15 +312,22 @@ export class BridgeService {
     conversationContext?: string;
     collaborationMode?: ModeKind;
     model?: string;
+    sandbox?: SandboxMode;
+    approvalPolicy?: AskForApproval;
+    lockedDecisions?: string[];
+    scopeIn?: string[];
+    scopeOut?: string[];
     isFixRound?: boolean;
     mode?: "async" | "sync";
     syncTimeoutSeconds?: number;
     effort?: string;
   }) {
+    const releaseGenAtStart = this.threadReleaseGen.get(input.threadId) ?? 0;
     const existing = this.registry.getThread(input.threadId);
 
     // Check for human takeover messages added directly in Codex Desktop App
     let humanIntervened = false;
+    let observedTurnCount: number | undefined;
     const humanMessages: string[] = [];
     try {
       const turnsRes = await this.client.threadTurnsList({
@@ -306,10 +357,7 @@ export class BridgeService {
             }
           }
         }
-        this.registry.updateThread(input.threadId, (rec) => ({
-          ...rec,
-          lastKnownTurnCount: turns.length,
-        }));
+        observedTurnCount = turns.length;
       }
     } catch {
       // Non-fatal if server does not have paginated turns yet
@@ -319,6 +367,16 @@ export class BridgeService {
       threadId: input.threadId,
       cwd: existing?.worktreePath ?? existing?.workspacePath ?? null,
       model: input.model,
+      sandbox: input.sandbox,
+      approvalPolicy: input.approvalPolicy,
+    }).catch((err: unknown) => {
+      if (!(err instanceof Error) || !/already has an active writer/i.test(err.message)) throw err;
+      throw new Error(
+        `Thread ${input.threadId} (${codexDeepLink(input.threadId)}) already has an active writer held by another Codex process (typically Codex Desktop App). ` +
+        "Do NOT silently start a second Monitor thread. Ask the user to close/unload the thread in Codex Desktop App (or restart Codex Desktop App to release its writer lock) and retry, " +
+        "continue directly in Codex Desktop App, or explicitly authorize creating a new thread with forceNewThread: true.",
+        { cause: err },
+      );
     });
 
     const instructions = existing?.role === "monitor"
@@ -327,12 +385,23 @@ export class BridgeService {
       threadId: input.threadId,
       input: [{ type: "text", text: buildContinueInstruction(input.instruction, input.conversationContext) }],
       collaborationMode: this.collaborationMode(input, resumeRes, instructions),
+      approvalPolicy: input.approvalPolicy,
       effort: input.effort ?? this.config.defaultEffort ?? null,
     });
     const turnId = turnRes.turn.id;
 
-    this.registry.updateThread(input.threadId, (rec) => ({
+    if (
+      existing?.role === "monitor" && this.config.monitorHoldLock &&
+      (this.threadReleaseGen.get(input.threadId) ?? 0) === releaseGenAtStart
+    ) {
+      this.client.retainThread(input.threadId);
+    }
+    const updated = this.registry.updateThread(input.threadId, (rec) => ({
       ...rec,
+      lockedDecisions: input.lockedDecisions?.length ? input.lockedDecisions : rec.lockedDecisions,
+      scopeIn: input.scopeIn?.length ? input.scopeIn : rec.scopeIn,
+      scopeOut: input.scopeOut?.length ? input.scopeOut : rec.scopeOut,
+      lastKnownTurnCount: observedTurnCount ?? rec.lastKnownTurnCount,
       status: "running",
       lastTurnId: turnId,
       fixRounds: input.isFixRound ? rec.fixRounds + 1 : rec.fixRounds,
@@ -343,42 +412,35 @@ export class BridgeService {
       turnId,
       workspacePath: existing?.worktreePath ?? existing?.workspacePath ?? process.cwd(),
       collaborationMode: input.collaborationMode ?? "default",
-      scopeIn: existing?.scopeIn,
-      scopeOut: existing?.scopeOut,
+      scopeIn: updated?.scopeIn,
+      scopeOut: updated?.scopeOut,
     });
 
-    const mode = input.mode ?? "async";
-    if (mode === "sync") {
-      const snapshot = await this.monitor.waitForCompletion(
-        input.threadId,
-        input.syncTimeoutSeconds ?? 300,
-      );
-      return {
-        threadId: input.threadId,
-        turnId,
-        status: snapshot.status,
-        humanIntervened,
-        humanMessages,
-        codexDeepLink: codexDeepLink(input.threadId),
-        summary: snapshot.lastMessage,
-        modifiedFiles: snapshot.modifiedFiles,
-        pendingApprovals: snapshot.pendingApprovals,
-        pendingUserInputs: snapshot.pendingUserInputs,
-        planText: snapshot.planText,
-        planSteps: snapshot.planSteps,
-        asyncQuestions: snapshot.asyncQuestions,
-        executedCommands: snapshot.executedCommands,
-        watchdogAlerts: snapshot.watchdogAlerts,
-      };
-    }
-
-    return {
+    const result = {
       threadId: input.threadId,
       turnId,
       status: "running",
       humanIntervened,
       humanMessages,
       codexDeepLink: codexDeepLink(input.threadId),
+    };
+    if (input.mode !== "sync") return result;
+    return { ...result, ...await this.completionDetails(input.threadId, input.syncTimeoutSeconds) };
+  }
+
+  private async completionDetails(threadId: string, timeoutSeconds = 300) {
+    const snapshot = await this.monitor.waitForCompletion(threadId, timeoutSeconds);
+    return {
+      status: snapshot.status,
+      summary: snapshot.lastMessage,
+      modifiedFiles: snapshot.modifiedFiles,
+      pendingApprovals: snapshot.pendingApprovals,
+      pendingUserInputs: snapshot.pendingUserInputs,
+      planText: snapshot.planText,
+      planSteps: snapshot.planSteps,
+      asyncQuestions: snapshot.asyncQuestions,
+      executedCommands: snapshot.executedCommands,
+      watchdogAlerts: snapshot.watchdogAlerts,
     };
   }
 
@@ -733,6 +795,8 @@ export class BridgeService {
   }
 
   async threadRelease(input: { threadId: string; openInApp?: boolean }) {
+    this.threadReleaseGen.set(input.threadId, (this.threadReleaseGen.get(input.threadId) ?? 0) + 1);
+    this.client.releaseRetainedThread(input.threadId);
     let status = "unsubscribed";
     try {
       const res = await this.client.threadUnsubscribe({ threadId: input.threadId });

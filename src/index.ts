@@ -60,6 +60,9 @@ export function createMcpServer(service: BridgeService): McpServer {
       useWorktree: z.boolean().optional(),
       agyConversationId: z.string().optional(),
       allowDuplicate: z.boolean().optional(),
+      forceNewThread: z.boolean().optional().describe(
+        "Break the default 1-to-1 AGY conversation to Monitor thread binding. Set true only with explicit user authorization.",
+      ),
       openInApp: z.boolean().optional(),
     },
     async (args) => jsonResult(await service.taskStart(args)),

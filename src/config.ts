@@ -14,6 +14,8 @@ export interface BridgeConfig {
   clientVersion: string;
   dataDir: string;
   idleTtlMs: number;
+  monitorHoldLock: boolean;
+  monitorIdleTtlMs: number;
   rpcTimeoutMs: number;
   maxFixRounds: number;
   hardMaxFixRounds: number;
@@ -82,6 +84,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     clientVersion: "0.1.0",
     dataDir,
     idleTtlMs: parseIntEnv(env.AGY_CODEX_IDLE_TTL_MS, 300_000, 10_000, 3_600_000),
+    monitorHoldLock: env.AGY_CODEX_MONITOR_HOLD_LOCK !== "false",
+    monitorIdleTtlMs: parseIntEnv(env.AGY_CODEX_MONITOR_IDLE_TTL_MS, 14_400_000, 60_000, 86_400_000),
     rpcTimeoutMs: parseIntEnv(env.AGY_CODEX_RPC_TIMEOUT_MS, 60_000, 5_000, 300_000),
     maxFixRounds,
     hardMaxFixRounds,

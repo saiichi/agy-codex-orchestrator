@@ -14,7 +14,7 @@
 - **Codex Desktop App 同 Workspace 可见 + 人机无缝接力**：
   - 基于官方 **`codex app-server` JSON-RPC 2.0** 协议（而非会隐藏在侧边栏外的 `codex exec`），优先对齐本机 Codex App 内置 CLI 版本。
   - 通过 `project/list` → 幂等 `project/create` → `thread/start(cwd, projectId, threadSource="user")` → `thread/name/set` 自动归入与 AGY 相同的 Workspace Project。
-  - 每轮 Turn 结束主动 `thread/unsubscribe` 释放活跃写锁，人类随时可在 Codex App 中直接接管追问；下次 `codex_task_continue` 会自动检测并同步人类新增消息。
+  - Executor 和 Reviewer 每轮结束自动释放写锁。Monitor 默认跨轮保留写锁，可通过 `codex_thread_release` 手动交接。下次 `codex_task_continue` 会自动检测并同步用户新增消息。
   - 无活跃任务时自动闲置回收 `app-server` 子进程，避免长驻进程引发的 Refresh Token 失效与子 MCP 进程堆积。
 - **三层防 GPT 过度防御（Anti-Over-Defense）**：
   - Executor 指令：信任内部类型不变量、Fail Fast、严格 YAGNI 与最小 Diff，禁止层层 `try/catch` 吞错和冗余防御样板。
@@ -99,16 +99,20 @@ npm run uninstall:global
 
 例如，输入 `/codex-monitor 修复解析器的空输入问题，补回归测试并运行 npm test`。AGY 将原始需求交给 `[AGY][Monitor]` 线程，由 Codex 负责调研、规划、实现和验证。明确的修复任务直接使用 `default`。大型、开放式或要求先规划的任务使用 `plan`，计划通过后在同一线程切回 `default`。
 
-在对话中途调用 `/codex-monitor` 时，如有会话 ID，AGY 先用 `codex_thread_list({ workspacePath, agyConversationId })` 筛选当前会话的线程。注册表和实时查询（`agyOnly: false`）均支持此筛选。同一任务有运行中的回合时先等待，续接时用 `codex_task_continue` 的可选字段 `conversationContext` 补充新确认的事实。新建线程时用 `codex_task_start` 的可选字段 `conversationContext` 汇总原始目标、约束、已排除的方案和复现信息，用 `lockedDecisions` 传递已确定的决策。AGY 仅复用对话已有信息，不额外查仓库、规划、改文件或运行测试。
+**同一工作区内，一个 AGY 会话默认绑定一个 Monitor 线程。** 从复盘、采纳方案到实施和代码审查，每次派发前都用 `codex_thread_list({ workspacePath, agyConversationId })` 查找最近更新的 Monitor 线程。注册表和实时查询（`agyOnly: false`）均支持会话筛选。已有回合在运行或等待输入、审批时先等待，结束后用 `codex_task_continue` 续接。传入 `agyConversationId` 后，即使再次调用 `codex_task_start` 并指定 `allowDuplicate: true`，桥接层也会返回活跃线程或自动续接原线程。
 
-AGY 通过 `codex_task_wait` 静默等待，普通命令、文件变动和差异更新不会唤醒它。回合结束或出现待处理输入、审批时，AGY 自行处理常规工程选择，过滤过度防御的代码与计划、反复请示、跳过验证或过度模拟测试等行为。桥接层提供 `over_defense_signal`、`defensive_hesitation` 和 `unverified_completion` 告警。自主跟进最多 3 轮。仅高风险授权、密钥或认证、产品或破坏性决策、指定的计划评审和熔断等情况需要用户介入。详见[监控流程](./skills/codex-monitor/SKILL.md)和[判断示例](./skills/codex-monitor/references/escalation-and-anti-defense.md)。
+中途启用时，AGY 仅复用对话已有信息，不额外查仓库、规划、改文件或运行测试。新建线程时用 `conversationContext` 汇总原始目标、约束、已排除的方案和复现信息，用 `lockedDecisions` 传递已确定的决策。续接时用 `conversationContext` 补充新确认的事实。
+
+Monitor 默认保留订阅和写锁，Codex Desktop App 可只读查看。要在桌面端直接输入，请让 AGY 调用 `codex_thread_release({ threadId })`。桥接进程退出或空闲回收后写锁也会释放，会话绑定仍保存在注册表中。若续接报 `already has an active writer`，AGY 必须停止并请用户决定如何继续。建议在桌面端关闭该线程或重启应用后重试原线程。用户也可以直接在桌面端继续，或明确授权 AGY 使用 `forceNewThread: true` 另开线程。
+
+AGY 通过 `codex_task_wait` 静默等待，普通命令、文件变动和差异更新不会唤醒它。回合结束或出现待处理输入、审批时，AGY 自行处理常规工程选择，过滤过度防御的代码与计划、反复请示、跳过验证或过度模拟测试等行为。桥接层提供 `over_defense_signal`、`defensive_hesitation` 和 `unverified_completion` 告警。自主跟进最多 3 轮。仅写锁冲突、高风险授权、密钥或认证、产品或破坏性决策、指定的计划评审和熔断等情况需要用户介入。详见[监控流程](./skills/codex-monitor/SKILL.md)和[判断示例](./skills/codex-monitor/references/escalation-and-anti-defense.md)。
 
 ## MCP 工具列表（`agy-codex-bridge`）
 
 | Tool | 说明 |
 | :--- | :--- |
 | `codex_workspace_ensure` | 规范化路径并幂等创建/匹配对应 Codex Project |
-| `codex_task_start` | 按 `workflowMode` 创建 Exec 或 Monitor 线程，可选 `collaborationMode`（`plan` 或 `default`），支持异步、同步、幂等回执和 Git Worktree |
+| `codex_task_start` | 按 `workflowMode` 创建 Exec 线程或创建、复用 Monitor 线程，可选 `collaborationMode`（`plan` 或 `default`），支持异步、同步、幂等回执和 Git Worktree |
 | `codex_task_continue` | 复用线程发送指令，可切换协作模式及模型，自动检测用户在 Codex App 的介入 |
 | `codex_task_wait` | 事件驱动等待，返回 `wakeReason`、计划、命令结果和待处理请求，默认 180 秒，可设 5–600 秒 |
 | `codex_task_respond_input` | 按问题 ID 回复输入请求，或提交 MCP 交互请求的操作和内容 |
@@ -135,6 +139,8 @@ AGY 通过 `codex_task_wait` 静默等待，普通命令、文件变动和差异
 | `AGY_CODEX_MAX_DISMISSED_P1` | `2` | 同任务架构师驳回 `P1` 触发熔断阈值 |
 | `AGY_CODEX_AUTO_APPROVE_SAFE` | `true` | 是否自动放行工作区内白名单读/测命令 |
 | `AGY_CODEX_IDLE_TTL_MS` | `300000` (5 min) | 无活跃 Turn 时自动回收 `codex app-server` 进程 |
+| `AGY_CODEX_MONITOR_HOLD_LOCK` | `true` | 仅设为 `false` 时，Monitor 恢复每轮结束自动退订并释放写锁 |
+| `AGY_CODEX_MONITOR_IDLE_TTL_MS` | `14400000`（4 小时） | 范围为 60000–86400000 毫秒。仍有 Monitor 保留写锁时，进程空闲回收时间取此值与 `AGY_CODEX_IDLE_TTL_MS` 中的较大值 |
 | `AGY_CODEX_DEFAULT_MODEL` | 继承 Codex 默认配置 | 覆盖默认 Codex 模型 |
 | `AGY_CODEX_DEFAULT_EFFORT` | 继承 Codex 默认配置 | 覆盖默认 reasoning effort |
 

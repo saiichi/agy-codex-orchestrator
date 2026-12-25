@@ -15,6 +15,7 @@ import type {
   JsonRpcId,
   Project,
   ThreadListParams,
+  ThreadResumeParams,
   ThreadStartParams,
   TurnStartParams,
 } from "../src/codex/protocol.js";
@@ -28,6 +29,8 @@ class MockCodexClient implements CodexClient {
   projects: Project[] = [];
   threads = new Map<string, { id: string; name?: string; cwd?: string; projectId?: string; sandbox?: string; turns: Array<{ id: string; userText: string }> }>();
   unsubscribed: string[] = [];
+  retained = new Set<string>();
+  released: string[] = [];
   steered: Array<{ threadId: string; expectedTurnId: string; text: string }> = [];
   serverResponses = new Map<JsonRpcId, unknown>();
   activeDeltaTotal = 0;
@@ -66,6 +69,19 @@ class MockCodexClient implements CodexClient {
     this.activeDeltaTotal += delta;
   }
 
+  retainThread(threadId: string): void {
+    this.retained.add(threadId);
+  }
+
+  isThreadRetained(threadId: string): boolean {
+    return this.retained.has(threadId);
+  }
+
+  releaseRetainedThread(threadId: string): void {
+    this.retained.delete(threadId);
+    this.released.push(threadId);
+  }
+
   getServerInfo() {
     return { codexBin: "mock-codex", userAgent: "mock/0.180", running: true };
   }
@@ -98,7 +114,7 @@ class MockCodexClient implements CodexClient {
     return { model: "start-model", reasoningEffort: "medium", thread: { id, cwd: params.cwd ?? undefined, projectId: params.projectId ?? undefined } };
   }
 
-  async threadResume(params: { threadId: string }) {
+  async threadResume(params: ThreadResumeParams) {
     const t = this.threads.get(params.threadId);
     return { model: "resume-model", reasoningEffort: "high", thread: { id: params.threadId, cwd: t?.cwd, projectId: t?.projectId } };
   }
@@ -314,10 +330,295 @@ describe("BridgeService end-to-end orchestration", () => {
       })).toEqual({ resolved: true, threadId, requestId: "questions" });
       expect(mockClient.serverResponses.get(42)).toEqual({ answers: { q: { answers: ["Yes", "Run tests"] } } });
       expect(new SessionRegistry(dataDir).getThread(threadId)?.status).toBe("running");
+      const forced = await call("codex_task_start", {
+        ...input, workflowMode: "monitor", collaborationMode: "plan", forceNewThread: true,
+        lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: ["vendor"],
+      });
+      expect(forced.threadId).not.toBe(threadId);
+      expect(start).toHaveBeenCalledTimes(2);
     } finally {
       await client.close();
       await server.close();
     }
+  });
+
+  function monitorInput() {
+    return {
+      workspacePath: workspaceDir, title: "Retro", taskPacket: "Review the parser",
+      workflowMode: "monitor" as const, agyConversationId: "chat-a",
+    };
+  }
+
+  function pauseNextTurnStart() {
+    const original = mockClient.turnStart.bind(mockClient);
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const turn = vi.spyOn(mockClient, "turnStart").mockImplementationOnce(async (params) => {
+      await gate;
+      return original(params);
+    });
+    return { turn, resume };
+  }
+
+  it.each(["architect", "monitor"] as const)(
+    "deduplicates identical session-less %s starts while turnStart is pending",
+    async (workflowMode) => {
+      const input = { workspacePath: workspaceDir, title: "Parser", taskPacket: "Test parser", workflowMode };
+      const start = vi.spyOn(mockClient, "threadStart");
+      const { turn, resume } = pauseNextTurnStart();
+      const first = service.taskStart(input);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(turn).toHaveBeenCalledTimes(1);
+      const second = service.taskStart(input);
+      await new Promise((resolve) => setImmediate(resolve));
+      resume();
+      const [created, duplicate] = await Promise.all([first, second]);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(turn).toHaveBeenCalledTimes(1);
+      expect(created.deduplicated).toBe(false);
+      expect(duplicate).toMatchObject({
+        deduplicated: true, threadId: created.threadId, turnId: created.turnId, receiptHash: created.receiptHash,
+      });
+    },
+  );
+
+  it.each(["initial", "follow-up"])(
+    "serializes concurrent %s Monitor starts without holding the lock during sync wait",
+    async (phase) => {
+      const input = monitorInput();
+      await service.workspaceEnsure({ workspacePath: workspaceDir });
+      const start = vi.spyOn(mockClient, "threadStart");
+      const resume = vi.spyOn(mockClient, "threadResume");
+      const wait = vi.spyOn(monitor, "waitForCompletion");
+      if (phase === "follow-up") {
+        const { threadId, turnId } = await service.taskStart(input);
+        mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+      }
+      const sync = service.taskStart({ ...input, mode: "sync", syncTimeoutSeconds: 5 });
+      const duplicate = await service.taskStart({ ...input, taskPacket: "Next phase", allowDuplicate: true });
+      const { threadId, turnId } = duplicate;
+      expect(duplicate).toMatchObject({ deduplicated: true, reused: true, status: "running" });
+      expect(turnId).toBeDefined();
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(resume).toHaveBeenCalledTimes(phase === "follow-up" ? 1 : 0);
+      expect(mockClient.threads.get(threadId)?.turns).toHaveLength(phase === "follow-up" ? 2 : 1);
+      expect(wait).toHaveBeenCalledWith(threadId, 5);
+      mockClient.emitNotification("item/completed", { threadId, item: { type: "agentMessage", text: "Done" } });
+      mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+      expect(await sync).toMatchObject({ threadId, turnId, deduplicated: false, status: "completed", summary: "Done" });
+    }, 2000,
+  );
+
+  it("forwards explicit sandbox and approval policy when resuming a Monitor", async () => {
+    const { threadId, turnId } = await service.taskStart(monitorInput());
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+    const resume = vi.spyOn(mockClient, "threadResume");
+    const turn = vi.spyOn(mockClient, "turnStart");
+    await service.taskStart({ ...monitorInput(), sandbox: "read-only", approvalPolicy: "never" });
+    expect(resume.mock.calls[0]![0]).toMatchObject({ threadId, sandbox: "read-only", approvalPolicy: "never" });
+    expect(turn.mock.calls[0]![0]).toMatchObject({ threadId, approvalPolicy: "never" });
+  });
+
+  it("rejects a worktree request for an unisolated Monitor without creating or resuming a thread", async () => {
+    const { threadId, turnId } = await service.taskStart(monitorInput());
+    const resume = vi.spyOn(mockClient, "threadResume");
+    const isolated = { ...monitorInput(), useWorktree: true };
+    const conflict = /not worktree-isolated.*confirm.*forceNewThread: true/;
+    await expect(service.taskStart(isolated)).rejects.toThrow(conflict);
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+    await expect(service.taskStart(isolated)).rejects.toThrow(conflict);
+    expect(mockClient.threads.size).toBe(1);
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it("keeps a Monitor released when completion arrives during manual handoff", async () => {
+    const { threadId, turnId } = await service.taskStart(monitorInput());
+    const retain = vi.spyOn(mockClient, "retainThread");
+    const handoff = service.threadRelease({ threadId });
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+    await handoff;
+    expect(retain).not.toHaveBeenCalled();
+    expect(mockClient.isThreadRetained(threadId)).toBe(false);
+    expect(mockClient.unsubscribed).toEqual([threadId, threadId]);
+    await service.taskContinue({ threadId, instruction: "Continue in AGY" });
+    expect(mockClient.isThreadRetained(threadId)).toBe(true);
+  });
+
+  it("does not re-retain a Monitor released while continuation turnStart is pending", async () => {
+    const { threadId, turnId } = await service.taskStart(monitorInput());
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+    expect(mockClient.isThreadRetained(threadId)).toBe(true);
+    const retain = vi.spyOn(mockClient, "retainThread");
+    const { turn, resume } = pauseNextTurnStart();
+    const continuing = service.taskContinue({ threadId, instruction: "Implement" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(turn).toHaveBeenCalledTimes(1);
+    await service.threadRelease({ threadId });
+    expect(mockClient.isThreadRetained(threadId)).toBe(false);
+    resume();
+    const next = await continuing;
+    expect(mockClient.isThreadRetained(threadId)).toBe(false);
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: next.turnId } });
+    expect(retain).not.toHaveBeenCalled();
+    expect(mockClient.isThreadRetained(threadId)).toBe(false);
+  });
+
+  it.each(["threadResume", "turnStart"] as const)(
+    "preserves Desktop messages and constraints for retry after a failed %s",
+    async (method) => {
+      const { threadId, turnId } = await service.taskStart({
+        ...monitorInput(), lockedDecisions: ["old"], scopeIn: ["src"], scopeOut: ["vendor"],
+      });
+      mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+      await service.threadRelease({ threadId });
+      const before = registry.getThread(threadId);
+      const userText = "Keep the public API";
+      mockClient.threads.get(threadId)!.turns.push({ id: "desktop", userText });
+      const message = method === "threadResume" ? "already has an active writer" : "turn rejected";
+      vi.spyOn(mockClient, method).mockRejectedValueOnce(new Error(message));
+      const next = { ...monitorInput(), lockedDecisions: ["new"], scopeIn: ["tests"], scopeOut: ["dist"] };
+      await expect(service.taskStart(next)).rejects.toThrow(message);
+      expect(new SessionRegistry(dataDir).getThread(threadId)).toEqual(before);
+      expect(mockClient.isThreadRetained(threadId)).toBe(false);
+      expect(await service.taskStart(next)).toMatchObject({
+        threadId, continuedExisting: true, humanIntervened: true, humanMessages: [userText],
+      });
+      expect(registry.getThread(threadId)).toMatchObject({
+        lockedDecisions: ["new"], scopeIn: ["tests"], scopeOut: ["dist"], lastKnownTurnCount: 2,
+      });
+    },
+  );
+
+  it.each(["threadSetName", "turnStart"] as const)(
+    "releases a failed initial %s without persisting a running Monitor and permits retry",
+    async (method) => {
+      const error = new Error(`${method} failed`);
+      const retain = vi.spyOn(mockClient, "retainThread");
+      vi.spyOn(mockClient, method).mockRejectedValueOnce(error);
+      await expect(service.taskStart(monitorInput())).rejects.toBe(error);
+      const [failedId] = mockClient.threads.keys();
+      expect(retain).not.toHaveBeenCalled();
+      expect(mockClient.released).toEqual([failedId]);
+      expect(mockClient.unsubscribed).toEqual([failedId]);
+      expect(mockClient.activeDeltaTotal).toBe(0);
+      expect(new SessionRegistry(dataDir).listThreads()).toEqual([]);
+      const retry = await service.taskStart(monitorInput());
+      expect(retry.threadId).not.toBe(failedId);
+      expect(retry.turnId).toBeDefined();
+      expect(new SessionRegistry(dataDir).listThreads()).toMatchObject([
+        { threadId: retry.threadId, status: "running", lastTurnId: retry.turnId },
+      ]);
+      expect(mockClient.isThreadRetained(retry.threadId)).toBe(true);
+    },
+  );
+
+  it("checks scope drift only for current edits while preserving the cumulative file list", async () => {
+    const { threadId, turnId } = await service.taskStart({ ...monitorInput(), scopeIn: ["src"] });
+    const edit = (path: string) => mockClient.emitNotification("item/completed", {
+      threadId, item: { type: "fileChange", changes: [{ path }] },
+    });
+    edit("src/parser.ts");
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+    await service.taskStart({ ...monitorInput(), scopeIn: ["tests"] });
+    edit("tests/parser.test.ts");
+    const status = monitor.getStatus(threadId);
+    expect(status.modifiedFiles).toEqual(["src/parser.ts", "tests/parser.test.ts"]);
+    expect(status.watchdogAlerts).toEqual([]);
+    edit("src/other.ts");
+    expect(monitor.getStatus(threadId).watchdogAlerts).toMatchObject([
+      { code: "scope_drift", message: "Modified out-of-scope file(s): src/other.ts" },
+    ]);
+  });
+
+  it.each(["running", "waiting_input", "waiting_approval"])(
+    "returns the %s Monitor across phases even with allowDuplicate",
+    async (status) => {
+      const start = vi.spyOn(mockClient, "threadStart");
+      const first = await service.taskStart(monitorInput());
+      registry.updateThread(first.threadId, (rec) => ({ ...rec, status }));
+      const next = await service.taskStart({
+        ...monitorInput(), title: "Adoption", taskPacket: "Apply findings", allowDuplicate: true,
+      });
+      expect(next).toMatchObject({
+        threadId: first.threadId, turnId: first.turnId, projectId: first.projectId, status,
+        codexDeepLink: first.codexDeepLink, deduplicated: true, reused: true, continuedExisting: false,
+      });
+      expect(next.receiptHash).not.toBe(first.receiptHash);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(mockClient.threads.get(first.threadId)?.turns).toHaveLength(1);
+    },
+  );
+
+  it("continues the completed Monitor with updated constraints and releases it for manual handoff", async () => {
+    const start = vi.spyOn(mockClient, "threadStart");
+    const turns = vi.spyOn(mockClient, "turnStart");
+    const first = await service.taskStart({ ...monitorInput(), scopeIn: ["old"], scopeOut: ["vendor"] });
+    const { threadId } = first;
+    expect(mockClient.isThreadRetained(threadId)).toBe(true);
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: first.turnId } });
+    expect(mockClient.isThreadRetained(threadId)).toBe(true);
+    expect(mockClient.unsubscribed).toEqual([]);
+    const plan = await service.taskStart({
+      ...monitorInput(), title: "Adoption", taskPacket: "Adopt findings", allowDuplicate: true,
+      collaborationMode: "plan", model: "custom", effort: "low", conversationContext: "Keep JSON",
+      lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: [],
+    });
+    expect(plan).toMatchObject({
+      threadId, projectId: first.projectId, status: "running", codexDeepLink: first.codexDeepLink,
+      deduplicated: false, reused: true, continuedExisting: true,
+    });
+    expect(plan.turnId).not.toBe(first.turnId);
+    expect(mockClient.isThreadRetained(threadId)).toBe(true);
+    expect(turns.mock.calls[1]![0].collaborationMode).toMatchObject({
+      mode: "plan", settings: { model: "custom", reasoning_effort: "low" },
+    });
+    const text = mockClient.threads.get(threadId)!.turns[1]!.userText;
+    expect(text).toMatch(/Keep JSON.*## Follow-up: Adoption.*Adopt findings.*Keep API.*src.*Plan only/s);
+    expect(text.match(/Keep JSON/g)).toHaveLength(1);
+    expect(text).not.toContain("# Task:");
+    expect(new SessionRegistry(dataDir).getThread(threadId)).toMatchObject({
+      lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: ["vendor"],
+    });
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: plan.turnId } });
+    const exec = await service.taskStart({
+      ...monitorInput(), collaborationMode: "default", taskPacket: "Implement it", scopeOut: ["dist"],
+    });
+    expect(exec.threadId).toBe(threadId);
+    expect(registry.getThread(threadId)?.scopeOut).toEqual(["dist"]);
+    expect(mockClient.threads.get(threadId)!.turns[2]!.userText).toMatch(/Implement it.*dist.*run real verification/s);
+    expect(start).toHaveBeenCalledTimes(1);
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: exec.turnId } });
+    await service.threadRelease({ threadId });
+    expect(mockClient.released).toEqual([threadId]);
+    expect(mockClient.unsubscribed).toEqual([threadId]);
+  });
+
+  it("isolates identical requests by conversation, workspace and role and uses the latest Monitor", async () => {
+    const input = monitorInput();
+    const first = await service.taskStart(input);
+    const otherChat = await service.taskStart({ ...input, agyConversationId: "chat-b" });
+    const otherWorkspace = await service.taskStart({ ...input, workspacePath: tmpRoot });
+    const forced = await service.taskStart({ ...input, forceNewThread: true });
+    const executor = await service.taskStart({ ...input, workflowMode: "architect" });
+    expect(new Set([first, otherChat, otherWorkspace, forced, executor].map((t) => t.threadId)).size).toBe(5);
+    expect(await service.taskStart(input)).toMatchObject({ threadId: forced.threadId, reused: true });
+  });
+
+  it("surfaces writer conflicts on direct and automatic continuation without splitting the chat", async () => {
+    const { threadId, turnId } = await service.taskStart(monitorInput());
+    mockClient.emitNotification("turn/completed", { threadId, turn: { id: turnId } });
+    const conflict = new Error(`codex RPC thread/resume error (-32600): thread ${threadId} already has an active writer`);
+    const resume = vi.spyOn(mockClient, "threadResume").mockRejectedValue(conflict);
+    const message = `Thread ${threadId} (codex://threads/${threadId}) already has an active writer`;
+    await expect(service.taskContinue({ threadId, instruction: "Implement" })).rejects.toThrow(message);
+    await expect(service.taskStart({ ...monitorInput(), allowDuplicate: true })).rejects.toThrow(
+      /Do NOT silently start a second Monitor thread.*restart Codex Desktop App.*continue directly.*forceNewThread: true/,
+    );
+    expect(mockClient.threads.size).toBe(1);
+    expect(mockClient.threads.get(threadId)?.turns).toHaveLength(1);
+    const other = new Error("missing thread");
+    resume.mockRejectedValueOnce(other);
+    await expect(service.taskStart(monitorInput())).rejects.toBe(other);
   });
 
   it("deduplicates persisted legacy receipts only for default modes", async () => {
