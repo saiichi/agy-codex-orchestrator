@@ -45,6 +45,7 @@ export function createMcpServer(service: BridgeService): McpServer {
       workspacePath: z.string().min(1),
       title: z.string().min(1),
       taskPacket: z.string().min(1),
+      conversationContext: z.string().optional(),
       workflowMode: z.enum(["architect", "monitor"]).default("architect"),
       collaborationMode: z.enum(["plan", "default"]).optional(),
       lockedDecisions: z.array(z.string()).optional(),
@@ -70,6 +71,7 @@ export function createMcpServer(service: BridgeService): McpServer {
     {
       threadId: z.string().min(1),
       instruction: z.string().min(1),
+      conversationContext: z.string().optional(),
       collaborationMode: z.enum(["plan", "default"]).optional(),
       model: z.string().optional(),
       isFixRound: z.boolean().optional(),
@@ -188,6 +190,7 @@ export function createMcpServer(service: BridgeService): McpServer {
     "List Codex threads linked to a workspace (AGY-managed registry by default, or live Codex App-Server threads).",
     {
       workspacePath: z.string().optional(),
+      agyConversationId: z.string().optional(),
       agyOnly: z.boolean().optional(),
       limit: z.number().int().min(1).max(100).optional(),
     },

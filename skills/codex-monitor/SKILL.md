@@ -7,15 +7,18 @@ description: >-
 
 # Codex Monitor Mode
 
-Use this workflow in place of the architect workflow for the explicit request. Codex owns exploration, planning, implementation, testing and fixes. AGY must not investigate the repository in depth, design a plan, edit files or run tests.
+Use this workflow in place of the architect workflow for the explicit request. Codex owns exploration, planning, implementation, testing and fixes. AGY must not explore the repository, design a plan, edit files or run tests.
 
 ## Dispatch
 
-Pass the user's request directly as `taskPacket`, preserving constraints and verification commands. Call `codex_task_start` with the absolute `workspacePath`, a short `title`, `workflowMode: "monitor"`, `mode: "async"` and the chosen `collaborationMode`.
-Pass `agyConversationId` when available so the Stop Hook can match `running`, `waiting_input` and `waiting_approval` threads to the current conversation.
+When the user invokes `/codex-monitor` mid-conversation, use only facts already established in the current AGY chat. Never explore the repo, plan, edit or test in AGY before dispatch.
 
-- Choose `"plan"` for plan-first requests and large or open-ended work. Choose `"default"` for clear execution, bug fixes and tests.
-- For an existing task, find the requested thread via `codex_thread_list`. Wait on a live turn. For a finished turn use `codex_task_continue` with the user's instruction, chosen collaboration mode and `mode: "async"`. Honor any direct user instructions in `humanMessages`.
+1. When `agyConversationId` is available, first call `codex_thread_list({ workspacePath, agyConversationId })` to find a thread for the same task. Without the ID, use `codex_thread_list` to locate an explicitly requested thread.
+2. For the same task, wait on a live turn. For a finished turn, use `codex_task_continue` with the user's new `instruction`, any newly established AGY chat facts in `conversationContext`, the chosen `collaborationMode` and `mode: "async"`. Honor direct user instructions in `humanMessages`.
+3. For a new thread, call `codex_task_start` with the absolute `workspacePath`, a short `title`, `workflowMode: "monitor"`, `mode: "async"` and the chosen `collaborationMode`. Pass the user's request as `taskPacket`, preserving constraints and verification commands. Include `agyConversationId` when available for thread lookup and Stop Hook matching.
+   - Mid-conversation, include a `conversationContext` summary of the original goal, clarified requirements and constraints, rejected approaches, and user-provided errors, logs, repros and file paths. Put settled decisions in `lockedDecisions` and known path boundaries in `scopeIn` and `scopeOut`. Never forward a bare follow-up like "proceed" without prior context.
+
+Choose `"plan"` for plan-first requests and large or open-ended work. Choose `"default"` for clear execution, bug fixes and tests.
 
 ## Wait quietly
 

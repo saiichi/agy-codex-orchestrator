@@ -113,6 +113,7 @@ export const REVIEW_OUTPUT_SCHEMA: Record<string, unknown> = {
 export interface ExecutorPromptInput {
   title: string;
   taskPacket: string;
+  conversationContext?: string;
   lockedDecisions?: string[];
   scopeIn?: string[];
   scopeOut?: string[];
@@ -120,6 +121,10 @@ export interface ExecutorPromptInput {
 
 function taskSections(input: ExecutorPromptInput): string[] {
   const sections: string[] = [`# Task: ${input.title}`, "", input.taskPacket.trim()];
+  const context = input.conversationContext?.trim();
+  if (context) {
+    sections.push("", "## Prior Conversation Context", context);
+  }
 
   if (input.lockedDecisions && input.lockedDecisions.length > 0) {
     sections.push(
@@ -166,6 +171,12 @@ export function buildExecutorPrompt(input: ExecutorPromptInput): string {
   );
 
   return sections.join("\n");
+}
+
+export function buildContinueInstruction(instruction: string, conversationContext?: string): string {
+  const context = conversationContext?.trim();
+  if (!context) return instruction;
+  return ["## New Conversation Context (From AGY Chat)", context, "", "## Instruction", instruction.trim()].join("\n");
 }
 
 export interface ReviewerPromptInput {

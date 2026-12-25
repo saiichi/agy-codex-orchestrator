@@ -147,9 +147,10 @@ export class SessionRegistry {
     );
   }
 
-  listThreads(workspacePath?: string, limit = 50): ThreadRecord[] {
-    const rows = Object.values(this.state.threads).filter((t) =>
-      workspacePath ? t.workspacePath === workspacePath : true,
+  listThreads(workspacePath?: string, limit = 50, agyConversationId?: string): ThreadRecord[] {
+    const rows = Object.values(this.state.threads).filter(
+      (t) => (!workspacePath || t.workspacePath === workspacePath) &&
+        (agyConversationId === undefined || t.agyConversationId === agyConversationId),
     );
     rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return rows.slice(0, limit);

@@ -4,6 +4,7 @@ import { syncCodexDesktopProjectIndex } from "./codex/desktop-project-sync.js";
 import type {
   ApprovalDecision,
   AskForApproval,
+  CodexThread,
   CollaborationMode,
   McpServerElicitationAction,
   ModeKind,
@@ -27,6 +28,7 @@ import {
 } from "./workflow/convergence-guard.js";
 import type { ThreadMonitor } from "./workflow/monitor.js";
 import {
+  buildContinueInstruction,
   buildExecutorPrompt,
   buildMonitorPrompt,
   buildReviewerPrompt,
@@ -102,6 +104,7 @@ export class BridgeService {
     workspacePath: string;
     title: string;
     taskPacket: string;
+    conversationContext?: string;
     workflowMode?: "architect" | "monitor";
     collaborationMode?: ModeKind;
     lockedDecisions?: string[];
@@ -123,10 +126,12 @@ export class BridgeService {
     });
 
     const isMonitor = input.workflowMode === "monitor";
+    const trimmedContext = input.conversationContext?.trim();
     const receiptHash = computeReceiptHash({
       workspacePath: ws.workspacePath,
       title: input.title,
       taskPacket: input.taskPacket,
+      ...(trimmedContext && { conversationContext: trimmedContext }),
       ...(isMonitor && { workflowMode: input.workflowMode }),
       ...(input.collaborationMode === "plan" && { collaborationMode: input.collaborationMode }),
       lockedDecisions: input.lockedDecisions ?? [],
@@ -172,7 +177,8 @@ export class BridgeService {
 
     await this.client.threadSetName({ threadId, name: threadTitle });
 
-    const promptText = isMonitor ? buildMonitorPrompt(input) : buildExecutorPrompt(input);
+    const promptInput = { ...input, conversationContext: trimmedContext || undefined };
+    const promptText = isMonitor ? buildMonitorPrompt(promptInput) : buildExecutorPrompt(promptInput);
     const collaborationMode = this.collaborationMode(input, threadRes, developerInstructions);
 
     const now = new Date().toISOString();
@@ -259,6 +265,7 @@ export class BridgeService {
   async taskContinue(input: {
     threadId: string;
     instruction: string;
+    conversationContext?: string;
     collaborationMode?: ModeKind;
     model?: string;
     isFixRound?: boolean;
@@ -318,7 +325,7 @@ export class BridgeService {
       ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
     const turnRes = await this.client.turnStart({
       threadId: input.threadId,
-      input: [{ type: "text", text: input.instruction }],
+      input: [{ type: "text", text: buildContinueInstruction(input.instruction, input.conversationContext) }],
       collaborationMode: this.collaborationMode(input, resumeRes, instructions),
       effort: input.effort ?? this.config.defaultEffort ?? null,
     });
@@ -673,20 +680,21 @@ export class BridgeService {
     };
   }
 
-  async threadList(input: { workspacePath?: string; agyOnly?: boolean; limit?: number }) {
+  async threadList(input: { workspacePath?: string; agyConversationId?: string; agyOnly?: boolean; limit?: number }) {
     const normalizedWs = input.workspacePath
       ? normalizeWorkspacePath(input.workspacePath)
       : undefined;
     const limit = input.limit ?? 30;
 
     if (input.agyOnly !== false) {
-      const localRows = this.registry.listThreads(normalizedWs, limit);
+      const localRows = this.registry.listThreads(normalizedWs, limit, input.agyConversationId);
       return {
         source: "registry",
         threads: localRows.map((t) => ({
           threadId: t.threadId,
           title: t.title,
           role: t.role,
+          agyConversationId: t.agyConversationId,
           status: t.status,
           workspacePath: t.workspacePath,
           projectId: t.projectId,
@@ -698,15 +706,23 @@ export class BridgeService {
       };
     }
 
-    const res = await this.client.threadList({
-      cwd: normalizedWs ?? null,
-      archived: false,
-      limit,
-    });
+    const matchingIds = input.agyConversationId === undefined ? undefined : new Set(
+      this.registry.listThreads(normalizedWs, Number.MAX_SAFE_INTEGER, input.agyConversationId).map((t) => t.threadId),
+    );
+    const threads: CodexThread[] = [];
+    const maxResults = matchingIds ? Math.min(limit, matchingIds.size) : limit;
+    let cursor: string | undefined;
+    while (threads.length < maxResults) {
+      const res = await this.client.threadList({ cwd: normalizedWs ?? null, archived: false, limit, cursor });
+      threads.push(...(matchingIds ? res.data.filter((t) => matchingIds.has(t.id)) : res.data));
+      if (!matchingIds || !res.nextCursor) break;
+      cursor = res.nextCursor;
+    }
     return {
       source: "codex_app_server",
-      threads: (res.data ?? []).map((t) => ({
+      threads: threads.slice(0, limit).map((t) => ({
         threadId: t.id,
+        ...(matchingIds && { agyConversationId: input.agyConversationId }),
         title: t.name ?? t.preview ?? "(untitled)",
         cwd: t.cwd,
         projectId: t.projectId,

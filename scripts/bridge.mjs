@@ -21984,9 +21984,9 @@ var SessionRegistry = class {
       (t) => t.workspacePath === workspacePath && t.receiptHash === receiptHash
     );
   }
-  listThreads(workspacePath, limit = 50) {
+  listThreads(workspacePath, limit = 50, agyConversationId) {
     const rows = Object.values(this.state.threads).filter(
-      (t) => workspacePath ? t.workspacePath === workspacePath : true
+      (t) => (!workspacePath || t.workspacePath === workspacePath) && (agyConversationId === void 0 || t.agyConversationId === agyConversationId)
     );
     rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return rows.slice(0, limit);
@@ -22345,6 +22345,10 @@ var REVIEW_OUTPUT_SCHEMA = {
 };
 function taskSections(input) {
   const sections = [`# Task: ${input.title}`, "", input.taskPacket.trim()];
+  const context = input.conversationContext?.trim();
+  if (context) {
+    sections.push("", "## Prior Conversation Context", context);
+  }
   if (input.lockedDecisions && input.lockedDecisions.length > 0) {
     sections.push(
       "",
@@ -22386,6 +22390,11 @@ function buildExecutorPrompt(input) {
     "- Run the verification commands listed above and report exact results."
   );
   return sections.join("\n");
+}
+function buildContinueInstruction(instruction, conversationContext) {
+  const context = conversationContext?.trim();
+  if (!context) return instruction;
+  return ["## New Conversation Context (From AGY Chat)", context, "", "## Instruction", instruction.trim()].join("\n");
 }
 function buildReviewerPrompt(input) {
   const sections = [
@@ -22499,10 +22508,12 @@ var BridgeService = class {
       openInApp: input.openInApp
     });
     const isMonitor = input.workflowMode === "monitor";
+    const trimmedContext = input.conversationContext?.trim();
     const receiptHash = computeReceiptHash({
       workspacePath: ws.workspacePath,
       title: input.title,
       taskPacket: input.taskPacket,
+      ...trimmedContext && { conversationContext: trimmedContext },
       ...isMonitor && { workflowMode: input.workflowMode },
       ...input.collaborationMode === "plan" && { collaborationMode: input.collaborationMode },
       lockedDecisions: input.lockedDecisions ?? [],
@@ -22541,7 +22552,8 @@ var BridgeService = class {
     const threadId = threadRes.thread.id;
     this.syncDesktopThread(ws, threadId);
     await this.client.threadSetName({ threadId, name: threadTitle });
-    const promptText = isMonitor ? buildMonitorPrompt(input) : buildExecutorPrompt(input);
+    const promptInput = { ...input, conversationContext: trimmedContext || void 0 };
+    const promptText = isMonitor ? buildMonitorPrompt(promptInput) : buildExecutorPrompt(promptInput);
     const collaborationMode = this.collaborationMode(input, threadRes, developerInstructions);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     this.registry.upsertThread({
@@ -22662,7 +22674,7 @@ var BridgeService = class {
     const instructions = existing?.role === "monitor" ? MONITOR_DEVELOPER_INSTRUCTIONS : EXECUTOR_DEVELOPER_INSTRUCTIONS;
     const turnRes = await this.client.turnStart({
       threadId: input.threadId,
-      input: [{ type: "text", text: input.instruction }],
+      input: [{ type: "text", text: buildContinueInstruction(input.instruction, input.conversationContext) }],
       collaborationMode: this.collaborationMode(input, resumeRes, instructions),
       effort: input.effort ?? this.config.defaultEffort ?? null
     });
@@ -22935,13 +22947,14 @@ var BridgeService = class {
     const normalizedWs = input.workspacePath ? normalizeWorkspacePath(input.workspacePath) : void 0;
     const limit = input.limit ?? 30;
     if (input.agyOnly !== false) {
-      const localRows = this.registry.listThreads(normalizedWs, limit);
+      const localRows = this.registry.listThreads(normalizedWs, limit, input.agyConversationId);
       return {
         source: "registry",
         threads: localRows.map((t) => ({
           threadId: t.threadId,
           title: t.title,
           role: t.role,
+          agyConversationId: t.agyConversationId,
           status: t.status,
           workspacePath: t.workspacePath,
           projectId: t.projectId,
@@ -22952,15 +22965,23 @@ var BridgeService = class {
         }))
       };
     }
-    const res = await this.client.threadList({
-      cwd: normalizedWs ?? null,
-      archived: false,
-      limit
-    });
+    const matchingIds = input.agyConversationId === void 0 ? void 0 : new Set(
+      this.registry.listThreads(normalizedWs, Number.MAX_SAFE_INTEGER, input.agyConversationId).map((t) => t.threadId)
+    );
+    const threads = [];
+    const maxResults = matchingIds ? Math.min(limit, matchingIds.size) : limit;
+    let cursor;
+    while (threads.length < maxResults) {
+      const res = await this.client.threadList({ cwd: normalizedWs ?? null, archived: false, limit, cursor });
+      threads.push(...matchingIds ? res.data.filter((t) => matchingIds.has(t.id)) : res.data);
+      if (!matchingIds || !res.nextCursor) break;
+      cursor = res.nextCursor;
+    }
     return {
       source: "codex_app_server",
-      threads: (res.data ?? []).map((t) => ({
+      threads: threads.slice(0, limit).map((t) => ({
         threadId: t.id,
+        ...matchingIds && { agyConversationId: input.agyConversationId },
         title: t.name ?? t.preview ?? "(untitled)",
         cwd: t.cwd,
         projectId: t.projectId,
@@ -24003,6 +24024,7 @@ function createMcpServer(service) {
       workspacePath: external_exports.string().min(1),
       title: external_exports.string().min(1),
       taskPacket: external_exports.string().min(1),
+      conversationContext: external_exports.string().optional(),
       workflowMode: external_exports.enum(["architect", "monitor"]).default("architect"),
       collaborationMode: external_exports.enum(["plan", "default"]).optional(),
       lockedDecisions: external_exports.array(external_exports.string()).optional(),
@@ -24027,6 +24049,7 @@ function createMcpServer(service) {
     {
       threadId: external_exports.string().min(1),
       instruction: external_exports.string().min(1),
+      conversationContext: external_exports.string().optional(),
       collaborationMode: external_exports.enum(["plan", "default"]).optional(),
       model: external_exports.string().optional(),
       isFixRound: external_exports.boolean().optional(),
@@ -24136,6 +24159,7 @@ function createMcpServer(service) {
     "List Codex threads linked to a workspace (AGY-managed registry by default, or live Codex App-Server threads).",
     {
       workspacePath: external_exports.string().optional(),
+      agyConversationId: external_exports.string().optional(),
       agyOnly: external_exports.boolean().optional(),
       limit: external_exports.number().int().min(1).max(100).optional()
     },

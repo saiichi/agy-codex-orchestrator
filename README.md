@@ -99,6 +99,8 @@ npm run uninstall:global
 
 例如，输入 `/codex-monitor 修复解析器的空输入问题，补回归测试并运行 npm test`。AGY 将原始需求交给 `[AGY][Monitor]` 线程，由 Codex 负责调研、规划、实现和验证。明确的修复任务直接使用 `default`。大型、开放式或要求先规划的任务使用 `plan`，计划通过后在同一线程切回 `default`。
 
+在对话中途调用 `/codex-monitor` 时，如有会话 ID，AGY 先用 `codex_thread_list({ workspacePath, agyConversationId })` 筛选当前会话的线程。注册表和实时查询（`agyOnly: false`）均支持此筛选。同一任务有运行中的回合时先等待，续接时用 `codex_task_continue` 的可选字段 `conversationContext` 补充新确认的事实。新建线程时用 `codex_task_start` 的可选字段 `conversationContext` 汇总原始目标、约束、已排除的方案和复现信息，用 `lockedDecisions` 传递已确定的决策。AGY 仅复用对话已有信息，不额外查仓库、规划、改文件或运行测试。
+
 AGY 通过 `codex_task_wait` 静默等待，普通命令、文件变动和差异更新不会唤醒它。回合结束或出现待处理输入、审批时，AGY 自行处理常规工程选择，过滤过度防御的代码与计划、反复请示、跳过验证或过度模拟测试等行为。桥接层提供 `over_defense_signal`、`defensive_hesitation` 和 `unverified_completion` 告警。自主跟进最多 3 轮。仅高风险授权、密钥或认证、产品或破坏性决策、指定的计划评审和熔断等情况需要用户介入。详见[监控流程](./skills/codex-monitor/SKILL.md)和[判断示例](./skills/codex-monitor/references/escalation-and-anti-defense.md)。
 
 ## MCP 工具列表（`agy-codex-bridge`）

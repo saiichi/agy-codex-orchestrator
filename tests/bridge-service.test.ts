@@ -14,6 +14,7 @@ import type {
 import type {
   JsonRpcId,
   Project,
+  ThreadListParams,
   ThreadStartParams,
   TurnStartParams,
 } from "../src/codex/protocol.js";
@@ -128,9 +129,12 @@ class MockCodexClient implements CodexClient {
     };
   }
 
-  async threadList() {
+  async threadList({ cursor, limit }: ThreadListParams = {}) {
+    const start = Number(cursor ?? 0);
+    const end = start + (limit ?? this.threads.size);
     return {
-      data: Array.from(this.threads.values()).map((t) => ({
+      nextCursor: end < this.threads.size ? String(end) : null,
+      data: Array.from(this.threads.values()).slice(start, end).map((t) => ({
         id: t.id,
         name: t.name,
         cwd: t.cwd,
@@ -249,12 +253,19 @@ describe("BridgeService end-to-end orchestration", () => {
       return JSON.parse((result.content as { text: string }[])[0]!.text);
     }
     try {
-      const input = { workspacePath: workspaceDir, title: "Parser", taskPacket: "Parse JSON" };
+      expect((await client.listTools()).tools).toHaveLength(13);
+      const input = {
+        workspacePath: workspaceDir, title: "Parser", taskPacket: "Parse JSON",
+        conversationContext: "  Empty input fails  ", agyConversationId: "chat-a",
+      };
       const { threadId, turnId, receiptHash } = await call("codex_task_start", {
         ...input, workflowMode: "monitor", collaborationMode: "plan",
         lockedDecisions: ["Keep API"], scopeIn: ["src"], scopeOut: ["vendor"],
       });
       expect(mockClient.threads.get(threadId)?.name).toBe("[AGY][Monitor] Parser");
+      expect(await call("codex_thread_list", { workspacePath: workspaceDir, agyConversationId: "chat-a" }))
+        .toMatchObject({ threads: [{ threadId, agyConversationId: "chat-a" }] });
+      expect(await call("codex_thread_list", { agyConversationId: "chat-b" })).toMatchObject({ threads: [] });
       expect(registry.getThread(threadId)?.role).toBe("monitor");
       expect(start.mock.calls[0]![0].developerInstructions).toBe(MONITOR_DEVELOPER_INSTRUCTIONS);
       expect(turns.mock.calls[0]![0]).toMatchObject({
@@ -264,6 +275,8 @@ describe("BridgeService end-to-end orchestration", () => {
         },
         input: [{ text: expect.stringMatching(/Parse JSON[\s\S]*Keep API[\s\S]*vendor[\s\S]*Plan only/) }],
       });
+      expect(mockClient.threads.get(threadId)!.turns[0]!.userText)
+        .toContain("Parse JSON\n\n## Prior Conversation Context\nEmpty input fails\n\n## Locked Decisions");
       const plan = [{ step: "Test parser", status: "pending" }];
       mockClient.emitNotification("turn/plan/updated", { threadId, turnId, plan, explanation: null });
       mockClient.emitNotification("item/completed", { threadId, item: { type: "plan", text: "Implement parser" } });
@@ -272,7 +285,12 @@ describe("BridgeService end-to-end orchestration", () => {
         wakeReason: "turn_completed", planText: "Implement parser", planSteps: plan,
         codexDeepLink: `codex://threads/${threadId}`, watchdogAlerts: [],
       });
-      await call("codex_task_continue", { threadId, instruction: "Implement", collaborationMode: "default" });
+      await call("codex_task_continue", {
+        threadId, instruction: "  Implement\n", conversationContext: "  Return null\n", collaborationMode: "default",
+      });
+      expect(turns.mock.calls[1]![0].input).toEqual([{
+        type: "text", text: "## New Conversation Context (From AGY Chat)\nReturn null\n\n## Instruction\nImplement",
+      }]);
       expect(turns.mock.calls[1]![0].collaborationMode).toEqual({
         mode: "default",
         settings: { model: "resume-model", reasoning_effort: "high", developer_instructions: MONITOR_DEVELOPER_INSTRUCTIONS },
@@ -312,11 +330,38 @@ describe("BridgeService end-to-end orchestration", () => {
     registry.updateThread(threadId, (rec) => ({ ...rec, receiptHash }));
     const legacy = { threadId, receiptHash, deduplicated: true };
     expect(await service.taskStart(input)).toMatchObject(legacy);
+    expect(await service.taskStart({ ...input, conversationContext: " \n " })).toMatchObject(legacy);
     expect(await service.taskStart({ ...input, workflowMode: "architect", collaborationMode: "default" }))
       .toMatchObject(legacy);
     const monitor = await service.taskStart({ ...input, workflowMode: "monitor" });
     const plan = await service.taskStart({ ...input, collaborationMode: "plan" });
     expect(new Set([receiptHash, monitor.receiptHash, plan.receiptHash]).size).toBe(3);
+  });
+
+  it("includes prior chat context in executor prompts and deduplicates only equivalent contexts", async () => {
+    const input = { workspacePath: workspaceDir, title: "Parser", taskPacket: "Proceed", scopeIn: ["src"] };
+    const first = await service.taskStart({ ...input, conversationContext: "  Fix empty input\n" });
+    expect(mockClient.threads.get(first.threadId)!.turns[0]!.userText)
+      .toContain("Proceed\n\n## Prior Conversation Context\nFix empty input\n\n## Scope Boundaries");
+    expect(await service.taskStart({ ...input, conversationContext: "Fix empty input" }))
+      .toMatchObject({ threadId: first.threadId, receiptHash: first.receiptHash, deduplicated: true });
+    const second = await service.taskStart({ ...input, conversationContext: "Fix invalid JSON" });
+    expect(second.receiptHash).not.toBe(first.receiptHash);
+  });
+
+  it.each([undefined, false])("filters threads by workspace and conversation before limiting (agyOnly=%s)", async (agyOnly) => {
+    const input = { workspacePath: workspaceDir, taskPacket: "Proceed", agyConversationId: "chat-a" };
+    await service.taskStart({ ...input, title: "Other chat", agyConversationId: "chat-b" });
+    await service.taskStart({ ...input, title: "Other workspace", workspacePath: tmpRoot });
+    const first = await service.taskStart({ ...input, title: "First" });
+    const second = await service.taskStart({ ...input, title: "Second" });
+    const query = { workspacePath: workspaceDir, agyConversationId: "chat-a", agyOnly };
+    const { threads } = await service.threadList(query);
+    expect(threads.map((t) => t.threadId).sort()).toEqual([first.threadId, second.threadId].sort());
+    expect(threads.map((t) => t.agyConversationId)).toEqual(["chat-a", "chat-a"]);
+    const limited = await service.threadList({ ...query, limit: 1 });
+    expect(limited.threads).toHaveLength(1);
+    expect(limited.threads[0]!.agyConversationId).toBe("chat-a");
   });
 
   it("separates mode receipts, honors overrides and rejects missing collaboration models", async () => {
@@ -627,12 +672,14 @@ describe("BridgeService end-to-end orchestration", () => {
       userText: "Please also export the helper function",
     });
 
+    const instruction = "  Proceed with cleanup\n";
     const cont = await service.taskContinue({
       threadId: started.threadId,
-      instruction: "Proceed with cleanup",
+      instruction,
       mode: "async",
     });
 
+    expect(mockClient.threads.get(started.threadId)!.turns.at(-1)!.userText).toBe(instruction);
     expect(cont.humanIntervened).toBe(true);
     expect(cont.humanMessages).toContain("Please also export the helper function");
   });
